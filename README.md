@@ -1,4 +1,5 @@
-# HYDRA v1.1
+# HYDRA v1.1 
+# Requires PYTHON v3.12, not tested on other versions
 
 **Dynamic Materials Testing Suite** — a desktop application for processing dynamic and quasi-static material characterisation tests (Split-Hopkinson Pressure Bar, Direct Impact, quasi-static, confined quasi-oedometric), with Monte-Carlo uncertainty propagation, Digital Image Correlation, and crack / wave analysis from high-speed imaging.
 
@@ -148,8 +149,8 @@ The result is a single `dist\HYDRA.exe`. See [`BUILD_WINDOWS.md`](BUILD_WINDOWS.
 
 | Document | Language |
 |---|---|
-| [Technical documentation v1.0](assets/docs/HYDRA_documentation_technique_FR.pdf) | Français |
-| [Technical documentation v1.0](assets/docs/HYDRA_technical_documentation_EN.pdf) | English |
+| [Technical documentation v1.1](assets/docs/HYDRA_documentation_technique_FR.pdf) | Français |
+| [Technical documentation v1.1](assets/docs/HYDRA_technical_documentation_EN.pdf) | English |
 
 The documentation describes the equations as implemented, with `file::function` references for each, and lists the assumptions and caveats found in the code. It is a verification document, not a theory manual.
 
