@@ -1,8 +1,8 @@
-# HYDRA
+# HYDRA v1.1
 
 **Dynamic Materials Testing Suite** — a desktop application for processing dynamic and quasi-static material characterisation tests (Split-Hopkinson Pressure Bar, Direct Impact, quasi-static, confined quasi-oedometric), with Monte-Carlo uncertainty propagation, Digital Image Correlation, and crack / wave analysis from high-speed imaging.
 
-> Developed and designed by Dr. Charles Francart · Current version: **v1.0**
+> Developed and designed by Dr. Charles Francart · Current version: **v1.1**
 
 HYDRA (`shpb_app`, Python · PySide6 · matplotlib) is a ported and extended re-implementation of a set of stand-alone processing scripts, gathered into a single graphical workflow: describe the test, load the raw signals, correct for wave dispersion, process, propagate uncertainties, correlate the images, and export everything.
 
