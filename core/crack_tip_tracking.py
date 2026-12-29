@@ -1739,7 +1739,7 @@ def extract_tip_arrival_time_in_polygon(dataset, crack, leaf_index: int, field_k
 
 def fit_tip_ridge_points(times: np.ndarray, arc_length: np.ndarray, pixel_size_mm: float | None = None,
                           uncertainty_px: np.ndarray | None = None,
-                          frame_rate_uncertainty_frac: float = 0.0):
+                          frame_rate_uncertainty_frac: float = 0.0, noise_in_time: bool = False):
     """Fit through a set of (time, arc-length) ridge points, for an
     indicative speed/R^2 -- see `PolygonTipRidgeResult`. Returns
     `(speed_px_per_s, speed_mm_per_s, r_squared, speed_stderr_px_per_s,
@@ -1770,6 +1770,18 @@ def fit_tip_ridge_points(times: np.ndarray, arc_length: np.ndarray, pixel_size_m
     s = np.asarray(arc_length, dtype=float)
     if t.size < 2 or np.allclose(t, t[0]):
         return None, None, None, None, None
+
+    if noise_in_time:
+        # "arrival (ROI)" points: the arrival TIME is picked at fixed arc
+        # lengths, so the noise is on t -- fit t(s) and invert
+        # (core.elastic_wave_speed.speed_from_arrival_times); a fit of s(t)
+        # under-estimates the speed.
+        from core.elastic_wave_speed import speed_from_arrival_times
+        finite = np.isfinite(t) & np.isfinite(s)
+        speed, _x0, r_squared = speed_from_arrival_times(s[finite], t[finite])
+        if speed is None:
+            return None, None, None, None, None
+        return speed, (speed * pixel_size_mm if pixel_size_mm else None), r_squared, None, None
 
     if uncertainty_px is not None:
         u = np.asarray(uncertainty_px, dtype=float)

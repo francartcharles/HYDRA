@@ -132,6 +132,11 @@ class ConfinementSettings:
     # core.confinement.radial_strain().
     alpha00: float = 0.0
     alpha0_l2: float = 0.0
+    # Optional values of the same two coefficients at ref_strain (None:
+    # coefficient constant, as in Forquin et al. 2007). When set, each one is
+    # interpolated linearly with the axial strain, like C1/C2.
+    alpha00_ref: float | None = None
+    alpha0_l2_ref: float | None = None
 
 
 @dataclass
@@ -322,6 +327,12 @@ class SHPBSettings:
     gage_temp_ob: float = 293.0
     k_value: list = field(default_factory=lambda: [0, 0, 0, 1, 0, 1])
     output_window_offset: float = 0.0  # manual timing correction for the (formula-derived) transmitted-wave window
+    # Reading instant of the transmitted wave (and of a specimen-mounted
+    # sensor): "same_instant" (both specimen faces at the same physical
+    # instant) or "follow_wave_front" (transmitted wave read L/c later and
+    # the sensor L/(2c) later, the original scripts' convention). See
+    # core.dispersion.TIME_CONVENTIONS.
+    time_convention: str = "same_instant"
     use_corrected_signal: bool = False  # Processing tab's "Use dispersion-corrected signal" checkbox
     sk_check: bool = False
     sk_value: list = field(default_factory=lambda: [0, 0, 0, 1, 0, 1, 0])

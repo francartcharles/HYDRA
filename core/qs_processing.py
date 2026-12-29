@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.process_shpb import _clamp_nominal_strain, _require_notched_geometry
+from core.process_shpb import _adiabatic_heating_coefficient, _clamp_nominal_strain, _require_notched_geometry
 
 
 @dataclass
@@ -84,7 +84,7 @@ def process_qs(
         # process_QS.py.
         _require_notched_geometry(specimen, d)
         dd = list(displacement)
-        denom = 2000 * specimen.re_pa[d] / math.cos(specimen.NoA_pa[d])
+        denom = 2000 * specimen.re_pa[d] / math.cos(math.radians(specimen.NoA_pa[d]))  # notch angle entered in degrees
 
         if not sk_check:
             t_s = [
@@ -95,7 +95,7 @@ def process_qs(
             ]
             t_stress = [
                 float(k_value[3]) * (1 - float(k_value[4]) * t_s[k])
-                * (coeff_load * abs(load[k]) ** float(k_value[5]))
+                * (coeff_load * abs(load[k])) ** float(k_value[5])   # (measured load x calibration factor) ** k5
                 / (1000 * specimen.th_pa[d] * 1000 * specimen.D_pa[d])
                 for k in range(len(load))
             ]
@@ -112,7 +112,7 @@ def process_qs(
                 kv = k_value if dd[i] <= float(sk_value[6]) else sk_value
                 t_stress.append(
                     float(kv[3]) * (1 - float(kv[4]) * t_s[i])
-                    * (coeff_load * abs(load[i]) ** float(kv[5]))
+                    * (coeff_load * abs(load[i])) ** float(kv[5])
                     / (1000 * specimen.th_pa[d] * 1000 * specimen.D_pa[d])
                 )
 
@@ -137,7 +137,7 @@ def process_qs(
         raise ValueError(f"Unknown type_check={type_check}")
 
     # Adiabatic temperature-rise model (Taylor-Quinney), same for every kinematics.
-    coeff_temp = specimen.xi_pa[d] / (specimen.cp_pa[d] * specimen.rho_pa[d])
+    coeff_temp = _adiabatic_heating_coefficient(specimen.xi_pa[d], specimen.cp_pa[d], specimen.rho_pa[d])
     temperature = [t0]
     for i in range(len(t_s) - 1):
         temperature.append(temperature[-1] + coeff_temp * t_stress[i] * 1e6 * (t_s[i + 1] - t_s[i]))

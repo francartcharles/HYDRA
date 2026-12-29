@@ -10,10 +10,18 @@ computes that coefficient (and its uncertainty) from bridge-level physical
 inputs, for whichever of the three standard Wheatstone bridge wiring
 options was used:
 
-- Quarter-bridge: 1 active gage, 3 fixed completion resistors.
-- Half-bridge: 2 active gages (axial + lateral, exploiting the bar's own
-  Poisson ratio for a lateral-strain compensation term).
-- Full-bridge: 4 active gages (2 axial + 2 lateral).
+- Quarter-bridge: 1 active gage, 3 fixed completion resistors:
+  V/Vex = GF eps / 4.
+- Half-bridge, axial + transverse ("Poisson") gages in ADJACENT arms:
+  V/Vex = GF eps (1 + nu) / 4.
+- Half-bridge, two AXIAL gages diametrically opposite on the bar, in
+  OPPOSITE arms (the usual SHPB mounting: bending cancels, the axial
+  strain counts twice): V/Vex = GF eps / 2 -- no Poisson ratio.
+- Full-bridge: 4 active gages (2 axial + 2 transverse):
+  V/Vex = GF eps (1 + nu) / 2.
+
+(The second half-bridge was not offered: with two opposite axial gages
+the axial + transverse formula gave a strain wrong by 2/(1 + nu).)
 
 Formulas are ported as literally as possible from the original for
 traceability; NOT independently re-validated against the original
@@ -28,22 +36,33 @@ from enum import Enum
 
 class BridgeType(Enum):
     QUARTER = "quarter"
-    HALF = "half"
+    HALF = "half"                 # axial + transverse gages, adjacent arms
+    HALF_AXIAL = "half_axial"     # two opposite axial gages, opposite arms
     FULL = "full"
 
 
 BRIDGE_LABELS = {
     BridgeType.QUARTER: "Quarter-Bridge",
-    BridgeType.HALF: "Half-Bridge",
+    BridgeType.HALF: "Half-Bridge\n(axial + transverse)",
+    BridgeType.HALF_AXIAL: "Half-Bridge\n(2 opposite axial)",
     BridgeType.FULL: "Full-Bridge",
 }
 
-# Whether the Poisson-ratio compensation term (and its uncertainty) applies
-# -- only quarter-bridge has no lateral gage to compensate for.
+# Whether the Poisson-ratio term (and its uncertainty) applies -- only the
+# wirings with transverse gages.
 USES_POISSON_RATIO = {
     BridgeType.QUARTER: False,
     BridgeType.HALF: True,
+    BridgeType.HALF_AXIAL: False,
     BridgeType.FULL: True,
+}
+
+# coefficient = BRIDGE_NUMERATOR / (GF(T) Vex gain [(1 + nu) if USES_POISSON_RATIO])
+BRIDGE_NUMERATOR = {
+    BridgeType.QUARTER: 4.0,
+    BridgeType.HALF: 4.0,
+    BridgeType.HALF_AXIAL: 2.0,
+    BridgeType.FULL: 2.0,
 }
 
 _REFERENCE_TEMPERATURE = 293.0  # K -- gage factor is specified at this temperature
@@ -87,30 +106,33 @@ def compute_cpg(
     `sg_t_pct` is the gage factor's temperature coefficient, in %/K (as
     entered by the user -- divided by 100 internally, matching the
     original's `SG_T = value/100`). `nub`/`nub_std` (bar Poisson ratio) are
-    only used -- and only required to be nonzero -- for half-/full-bridge.
+    only used for the wirings with transverse gages (USES_POISSON_RATIO).
     """
     if gf == 0 or vex == 0 or gain == 0 or temperature == 0:
         raise ValueError("Gage Factor, Input Tension, Gain and Temperature must all be nonzero.")
 
     sg_t = sg_t_pct / 100.0
-    thermal = gf * (1 + sg_t * (temperature - _REFERENCE_TEMPERATURE)) * vex
+    gf_factor = 1 + sg_t * (temperature - _REFERENCE_TEMPERATURE)
+    if gf_factor <= 0:
+        raise ValueError("The gage factor's temperature correction makes it non-positive at this temperature.")
+    thermal = gf * gf_factor * vex
 
-    if bridge_type == BridgeType.QUARTER:
-        value = (4 / thermal) / gain
-        rel_sq = (
-            (gf_std / gf) ** 2 + (vex_std / vex) ** 2
-            + (gain_std / gain) ** 2 + (temperature_std / temperature) ** 2
-        )
+    # First-order propagation through the actual formula: the temperature
+    # enters only through GF(T) = GF (1 + a (T - T0)), the Poisson ratio
+    # through (1 + nu). (It used to be propagated as if the coefficient were
+    # proportional to 1/T and 1/nu: about 4 x too large an uncertainty for
+    # a half-bridge, e.g. 3.40 % instead of 0.77 %.)
+    rel_sq = (
+        (gf_std / gf) ** 2 + (vex_std / vex) ** 2 + (gain_std / gain) ** 2
+        + (sg_t * temperature_std / gf_factor) ** 2
+    )
+    if USES_POISSON_RATIO[bridge_type]:
+        if nub <= -1:
+            raise ValueError("Bar Poisson Ratio must be greater than -1.")
+        value = (BRIDGE_NUMERATOR[bridge_type] / (thermal * (1 + nub))) / gain
+        rel_sq += (nub_std / (1 + nub)) ** 2
     else:
-        if nub == 0:
-            raise ValueError("Bar Poisson Ratio must be nonzero for half-/full-bridge.")
-        factor = 4 if bridge_type == BridgeType.HALF else 2
-        value = (factor / (thermal * (1 + nub))) / gain
-        rel_sq = (
-            (gf_std / gf) ** 2 + (vex_std / vex) ** 2
-            + (gain_std / gain) ** 2 + (temperature_std / temperature) ** 2
-            + (nub_std / nub) ** 2
-        )
+        value = (BRIDGE_NUMERATOR[bridge_type] / thermal) / gain
 
     std = value * math.sqrt(rel_sq)
     return CPGResult(value=value, std=std)

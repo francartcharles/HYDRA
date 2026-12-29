@@ -141,9 +141,41 @@ class BuiltModel:
     hier_param_names: tuple            # free-parameter names sampled hierarchically (kind="normal_hier")
     fixed_param_values: dict           # {name: float} for kind="fixed" params (not sampled at all)
     n_tests: int
+    model_error: bool = False          # True: likelihood with the model-error term MODEL_ERROR_NAME
 
 
-def build_model(parsed: ParsedEquation, priors: dict, tests: list, covariances: list):
+MODEL_ERROR_NAME = "model_error"      # relative model-error standard deviation (posterior variable)
+DEFAULT_MODEL_ERROR_SCALE = 0.1        # HalfNormal scale of MODEL_ERROR_NAME (10 % of each test's RMS)
+
+
+def covariance_eigen(cov) -> tuple:
+    """(eigenvalues >= 0, eigenvectors) of a measured covariance matrix
+    (symmetrized first; round-off negative eigenvalues set to 0)."""
+    cov = np.asarray(cov, dtype=float)
+    lam, q = np.linalg.eigh(0.5 * (cov + cov.T))
+    return np.clip(lam, 0.0, None), q
+
+
+def model_error_logp(residual, eigvals, eigvecs, sigma_model, xp=np):
+    """log N(residual | 0, C + sigma_model^2 I), C = Q diag(eigvals) Q^T:
+
+        -1/2 sum_i [ z_i^2 / (lam_i + s^2) + ln(lam_i + s^2) ] - N/2 ln(2 pi),  z = Q^T r
+
+    `xp` is numpy or pytensor.tensor (same expression in the PyMC graph).
+    The measured covariance comes from Monte-Carlo draws of smooth curves
+    driven by a handful of inputs: its rank is about that handful, far
+    below the number of points, so the exact MvNormal likelihood needed an
+    arbitrary jitter to be factorized at all and then forced the fit
+    along near-null directions. The model-error variance makes the
+    covariance full rank, and its size is inferred from the data."""
+    z = xp.dot(eigvecs.T, residual)
+    var = eigvals + sigma_model ** 2
+    n = eigvals.shape[0]
+    return -0.5 * xp.sum(z ** 2 / var + xp.log(var)) - 0.5 * n * np.log(2 * np.pi)
+
+
+def build_model(parsed: ParsedEquation, priors: dict, tests: list, covariances: list,
+                model_error_scale: float = DEFAULT_MODEL_ERROR_SCALE):
     """Builds (but does not sample) the pymc.Model for a calibration run.
 
     `parsed`: from core.calib_equation.parse_equation(equation_str).
@@ -159,7 +191,14 @@ def build_model(parsed: ParsedEquation, priors: dict, tests: list, covariances: 
     docstring for the hierarchical hyperprior formula) and its MvNormal-with-measured-
     covariance likelihood, built test-by-test via the SAME core.calib_equation.evaluate()
     call the numpy forward-preview path uses -- just against `_build_pytensor_backend()`
-    and PyMC random variables in the namespace instead of plain arrays."""
+    and PyMC random variables in the namespace instead of plain arrays.
+
+    `model_error_scale` > 0 (default): the likelihood of test j is
+    N(observed_j | phi_j, C_j + (s rms_j)^2 I), s ~ HalfNormal(model_error_scale)
+    the relative model error (variable MODEL_ERROR_NAME) and rms_j the RMS
+    of that test's observed curve -- see `model_error_logp`. 0 keeps the
+    former likelihood N(observed_j | phi_j, C_j) (Cholesky of C_j, which
+    then needs the covariance jitter)."""
     _require_pymc()
     import pymc as pm
     import pytensor.tensor as pt
@@ -204,6 +243,9 @@ def build_model(parsed: ParsedEquation, priors: dict, tests: list, covariances: 
             sigma = pt.sqrt((prior.hier_s0 ** 2) * prior.hier_nu0 / chi)
             hier_rvs[name] = pm.Normal(name, mu=mu, sigma=sigma, shape=n_tests)
 
+        use_model_error = model_error_scale is not None and float(model_error_scale) > 0
+        if use_model_error:
+            rel_error = pm.HalfNormal(MODEL_ERROR_NAME, sigma=float(model_error_scale))
         for j, (test, cov) in enumerate(zip(tests, covariances)):
             namespace = dict(test.variables)  # reserved vars (e, v, T, a, b, d), already on this test's own grid
             for name in fixed_values:
@@ -218,12 +260,19 @@ def build_model(parsed: ParsedEquation, priors: dict, tests: list, covariances: 
             # The covariance matrix is fixed (measured) data, not a random
             # variable -- its Cholesky factor is plain numpy, computed once
             # per test, not part of the pytensor graph.
+            if use_model_error:
+                observed = np.asarray(test.observed, dtype=float)
+                lam, q = covariance_eigen(cov)
+                rms = float(np.sqrt(np.mean(observed ** 2))) or 1.0
+                pm.Potential(f"obs_{j}_{test.label}",
+                             model_error_logp(observed - phi_j, lam, q, rel_error * rms, xp=pt))
+                continue
             chol_j = np.linalg.cholesky(np.asarray(cov, dtype=float))
             pm.MvNormal(f"obs_{j}_{test.label}", mu=phi_j, chol=chol_j, observed=test.observed)
 
     return BuiltModel(
         model=model, pooled_param_names=pooled_names, hier_param_names=hier_names,
-        fixed_param_values=fixed_values, n_tests=n_tests,
+        fixed_param_values=fixed_values, n_tests=n_tests, model_error=use_model_error,
     )
 
 

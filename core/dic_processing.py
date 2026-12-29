@@ -475,7 +475,7 @@ def run_dic(get_preprocessed_frame, mesh: MeshGrid, frame_indices: list[int],
                 }
 
             if use_icgn and icgn_groups:
-                refine_context = {"tracked": tracked, "frame_f": frame.astype(np.float32),
+                refine_context = {"tracked": tracked, "frame_f": dic_icgn.spline_frame(frame.astype(np.float32)),
                                   "ref_f": ref_f, "size": mesh.subset_size}
                 if n_workers > 1 and len(icgn_groups) > 1:
                     raw = run_map(_refine_group, icgn_groups, n_workers=n_workers,

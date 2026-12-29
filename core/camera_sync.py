@@ -116,6 +116,7 @@ class CameraSyncConfig:
     align_use_first_image: bool = True
     align_level_reference: bool = True         # draw a baseline on the reference camera that is rotated to horizontal
     align_interpolation: str = "cubic"
+    align_auto_refine: bool = True             # sub-pixel refinement of the clicked alignment (refine_alignment)
     autocrop: bool = True
     autocrop_margin_px: int = 0
 
@@ -140,6 +141,7 @@ class CameraSyncConfig:
     dark_scale_min: float = 0.2                # limits of the fitted factor
     dark_scale_max: float = 1.5
     calibration_pedestal: float = 0.0          # ADU added after (raw - dark) / gain: keeps the noise of dark pixels instead of clipping it at 0
+    calibration_pedestal_auto: bool = True     # pedestal off (0): use 4 x the noise of a raw dark frame (largest camera) instead
     flat_total_gain_limits: tuple = (0.6, 1.6)  # robust: limits of the full gain (as the script's clamp): above 1/min the noise is amplified too much
 
     # intensity equalisation (inter + intra camera)
@@ -540,8 +542,10 @@ class CameraCalibration:
             if stats is not None:
                 stats["negative_fraction"] = float(neg.mean())
                 stats["neg_mask"] = neg
-            if self.pedestal <= 0:
-                dc[neg] = self.noise_floor     # same rule as the script (the noise of the dark pixels is clipped)
+            # No substitution any more: the negative values used to be replaced by the
+            # noise floor (the script's rule), a positive bias in the dark areas. With a
+            # pedestal (the default, automatic) the noise stays symmetric; without one,
+            # they are only clipped at 0 at the very end (the smallest possible bias).
         out = dc / self.gain_map
         if self.pedestal > 0:
             out = out + self.pedestal          # the negative noise stays (symmetric noise, no bias)
@@ -578,10 +582,114 @@ def build_affine(shape, angle_deg: float = 0.0, dx: float = 0.0, dy: float = 0.0
     return (T @ R)[:2]
 
 
+# B-spline order used for each interpolation choice (exact positions, see warp_image)
+_SPLINE_ORDER = {"linear": 1, "cubic": 3, "lanczos": 5}
+
+
+def _inverse_affine(M: np.ndarray) -> np.ndarray:
+    M3 = np.vstack([np.asarray(M, dtype=np.float64), [0.0, 0.0, 1.0]])
+    return np.linalg.inv(M3)[:2]
+
+
 def warp_image(img: np.ndarray, M: np.ndarray, size, interpolation: str = "cubic") -> np.ndarray:
-    out = cv2.warpAffine(np.ascontiguousarray(img, dtype=np.float32), M.astype(np.float64), size,
-                         flags=INTERPOLATIONS[interpolation], borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    return np.clip(out, 0.0, None)
+    """`img` warped by the 2x3 matrix M (source -> destination pixel
+    coordinates, OpenCV convention) onto an image of `size` = (w, h).
+
+    Sampled at the EXACT positions with a B-spline (order 1/3/5 for
+    linear/cubic/lanczos, scipy.ndimage.affine_transform). cv2.warpAffine,
+    used before, rounds every position to 1/32 pixel: between frames of
+    different cameras interleaved in one sequence, that residue showed up
+    as a false displacement / strain in the DIC."""
+    from scipy import ndimage
+    src = np.asarray(img, dtype=np.float64)
+    inv = _inverse_affine(M)
+    # scipy works in (row, col): input(r, c) = A @ output(r, c) + offset
+    A = np.array([[inv[1, 1], inv[1, 0]], [inv[0, 1], inv[0, 0]]])
+    offset = np.array([inv[1, 2], inv[0, 2]])
+    w, h = int(size[0]), int(size[1])
+    out = ndimage.affine_transform(src, A, offset=offset, output_shape=(h, w),
+                                   order=_SPLINE_ORDER.get(interpolation, 3), mode="constant", cval=0.0,
+                                   prefilter=True)
+    return np.clip(out, 0.0, None).astype(np.float32)
+
+
+def refine_alignment(ref_img: np.ndarray, ref_matrix: np.ndarray, cam_img: np.ndarray, angle_deg: float,
+                     dx: float, dy: float, region: float = 0.8, step_px: int = 2, max_iter: int = 30,
+                     blur_sigmas=(4.0, 1.5, 0.0)):
+    """Sub-pixel refinement of a camera's rigid alignment (rotation about
+    the image centre + translation, as build_affine) onto the reference
+    camera, starting from the clicked one.
+
+    Minimizes sum[a I_cam(M^-1 p) + b - I_ref(M_ref^-1 p)]^2 over the
+    aligned frame (central `region` of it, every `step_px` pixel), with a
+    per-camera gain/offset (a, b) solved at each step, by Gauss-Newton on
+    (angle, dx, dy), coarse to fine (Gaussian blur `blur_sigmas`). Images
+    are sampled with cubic B-splines at exact positions. Returns
+    (angle_deg, dx, dy, info) with info = {"rms", "rms_initial",
+    "n_points", "iterations"}."""
+    from scipy import ndimage
+    h, w = ref_img.shape[:2]
+    mx0, my0 = 0.5 * (1 - region) * w, 0.5 * (1 - region) * h
+    gx, gy = np.meshgrid(np.arange(mx0, w - mx0, step_px), np.arange(my0, h - my0, step_px))
+    pts = np.stack([gx.ravel(), gy.ravel(), np.ones(gx.size)])
+    params = np.array([angle_deg, dx, dy], dtype=float)
+    params0 = params.copy()
+    info = {"rms": None, "rms_initial": None, "n_points": 0, "iterations": 0}
+
+    def sample(coef, M):
+        q = _inverse_affine(M) @ pts
+        inside = (q[0] >= 1) & (q[0] <= w - 2) & (q[1] >= 1) & (q[1] <= h - 2)
+        vals = ndimage.map_coordinates(coef, [q[1], q[0]], order=3, mode="nearest", prefilter=False)
+        return vals, inside
+
+    for sigma in blur_sigmas:
+        ref_s = ndimage.gaussian_filter(np.asarray(ref_img, np.float64), sigma) if sigma > 0 else np.asarray(ref_img, np.float64)
+        cam_s = ndimage.gaussian_filter(np.asarray(cam_img, np.float64), sigma) if sigma > 0 else np.asarray(cam_img, np.float64)
+        ref_c = ndimage.spline_filter(ref_s, order=3, mode="nearest")
+        cam_c = ndimage.spline_filter(cam_s, order=3, mode="nearest")
+        target, in_ref = sample(ref_c, ref_matrix)
+
+        def residual(par):
+            vals, inside = sample(cam_c, build_affine((h, w), *par))
+            ok = inside & in_ref
+            X = np.column_stack([vals[ok], np.ones(ok.sum())])
+            coef, *_ = np.linalg.lstsq(X, target[ok], rcond=None)
+            r = np.full(pts.shape[1], np.nan)
+            r[ok] = X @ coef - target[ok]
+            return r
+
+        steps = np.array([1e-3, 1e-2, 1e-2])
+        lam = 1e-3
+        r0 = residual(params)
+        if sigma == blur_sigmas[-1]:
+            info["rms_initial"] = float(np.sqrt(np.nanmean(residual(params0) ** 2)))   # clicked alignment, finest level
+        for it in range(max_iter):
+            J = np.empty((pts.shape[1], 3))
+            for k in range(3):
+                dp = np.zeros(3)
+                dp[k] = steps[k]
+                J[:, k] = (residual(params + dp) - residual(params - dp)) / (2 * steps[k])
+            ok = np.isfinite(r0) & np.all(np.isfinite(J), axis=1)
+            if ok.sum() < 50:
+                raise CameraSyncError("Automatic alignment: too little overlap between the cameras.")
+            JtJ = J[ok].T @ J[ok]
+            g = J[ok].T @ r0[ok]
+            while True:
+                delta = -np.linalg.solve(JtJ + lam * np.diag(np.diag(JtJ)), g)
+                r1 = residual(params + delta)
+                ok1 = np.isfinite(r1)
+                if np.nanmean(r1[ok1] ** 2) <= np.nanmean(r0[ok] ** 2) or lam > 1e6:
+                    break
+                lam *= 10
+            if np.nanmean(r1[ok1] ** 2) <= np.nanmean(r0[ok] ** 2):
+                params, r0 = params + delta, r1
+                lam = max(lam / 10, 1e-6)
+            info["iterations"] += 1
+            if abs(delta[0]) < 1e-5 and np.all(np.abs(delta[1:]) < 1e-4):
+                break
+    info["rms"] = float(np.sqrt(np.nanmean(r0 ** 2)))
+    info["n_points"] = int(np.isfinite(r0).sum())
+    return float(params[0]), float(params[1]), float(params[2]), info
 
 
 def warp_valid_mask(shape, M: np.ndarray, size, interpolation: str = "cubic") -> np.ndarray:
@@ -1252,6 +1360,15 @@ def prepare_calibration(cfg: CameraSyncConfig, progress=None, cancel_check=None)
     orig = [list(range(cfg.skip_start, total - cfg.skip_end)) for _ in range(cfg.n_cameras)]
 
     calibrations, diagnostics = [], {}
+    pedestal = float(cfg.calibration_pedestal)
+    if pedestal <= 0 and cfg.calibration_pedestal_auto:
+        noise = []
+        for cam in range(cfg.n_cameras):
+            darks = list_image_files(cfg.dark_folders[cam])
+            if darks:
+                noise.append(estimate_noise_sigma(read_image(darks[0], cfg.input_bit_depth).astype(np.float32)))
+        pedestal = float(np.ceil(4.0 * max(noise))) if noise else 0.0
+        diagnostics["automatic_pedestal_adu"] = pedestal
     for cam in range(cfg.n_cameras):
         check_cancelled(cancel_check)
         prog(f"Camera {cam + 1}: master dark", cam / (cfg.n_cameras * 2.0))
@@ -1273,7 +1390,7 @@ def prepare_calibration(cfg: CameraSyncConfig, progress=None, cancel_check=None)
         _write_png(f"{check}/master_flat_cam{cam + 1}.png", flat)
         _write_png(f"{check}/gain_map_cam{cam + 1}.png", gain)
         _export_calibration(cfg, cam, dark, gain)
-        cal = CameraCalibration(dark, flat, gain, max(float(np.std(dark)), 1.0), pedestal=float(cfg.calibration_pedestal),
+        cal = CameraCalibration(dark, flat, gain, max(float(np.std(dark)), 1.0), pedestal=pedestal,
                                 dark_scaling=cfg.dark_scaling, dark_scale_limits=(cfg.dark_scale_min, cfg.dark_scale_max))
         cal.prepare_dark_scaling()
         diagnostics_hot = int(cal._hot.sum())
@@ -1745,7 +1862,7 @@ def process_sequences(prep: PreparedData, alignment: AlignmentResult, crop_bbox,
         bands = [float(b.mean()) for b in np.array_split(freq, 8, axis=1)]      # 8 vertical bands, left -> right
         report.setdefault("calibration_negative_pixels", {})[f"cam{cam + 1}"] = {
             "mean_fraction": float(freq.mean()), "fraction_per_vertical_band_left_to_right": bands,
-            "frames_with_more_than_0.1pct": len(stats_neg), "pedestal_adu": cfg.calibration_pedestal}
+            "frames_with_more_than_0.1pct": len(stats_neg), "pedestal_adu": prep.calibrations[cam].pedestal}
         if freq.max() > 0:
             _write_png(f"{cfg.folder('check')}/negative_pixels_cam{cam + 1}.png", (freq * MAX16).astype(np.float32))
         if stats_neg or max(bands) > 0.003:          # many frames, or one region of the sensor (e.g. an edge) concentrates them
@@ -1753,8 +1870,8 @@ def process_sequences(prep: PreparedData, alignment: AlignmentResult, crop_bbox,
             report.setdefault("warnings", []).append(
                 f"Camera {cam + 1}: pixels were below the master dark (>0.1% of the image in {len(stats_neg)} frames; mean {100 * freq.mean():.2f}%, "
                 f"worst in vertical band {where + 1}/8 with {100 * bands[where]:.1f}%; map: alignment_check/negative_pixels_cam{cam + 1}.png). "
-                + ("The noise of those pixels is kept thanks to the calibration pedestal." if cfg.calibration_pedestal > 0 else
-                   "Their value was replaced by the noise floor (black pixels): set a calibration pedestal, check the dark frames "
+                + ("The noise of those pixels is kept thanks to the calibration pedestal." if prep.calibrations[cam].pedestal > 0 else
+                   "Their value was clipped at 0 (black pixels): set a calibration pedestal, check the dark frames "
                    "(exposure / temperature) or limit the flat-field amplification."))
 
     # ---------------- intensity normalisation ------------------------------------------------------

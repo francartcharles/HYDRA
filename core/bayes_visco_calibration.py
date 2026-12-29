@@ -54,16 +54,19 @@ parameter values are continuous rather than snapped to `linspace` steps, so
 the search converges wherever the true correlation peak is rather than to
 the nearest grid node ("freer convergence").
 
-The reported uncertainty is also more principled than the grid search's
-"grid points within 5% of the best" bookkeeping: once the search is done, a
-last GP is fit to every evaluated point and its posterior mean is sampled
-densely (tens of thousands of points) across the *entire continuous* search
-box -- still cheap, since this never touches the expensive forward model --
-and weighted by a softmax of the predicted score (see core/visco_
-calibration.py's SCORE_FUNCS for which goodness-of-fit metric that is --
-Pearson correlation or R²/NRMSE). The resulting weighted mean/std of each
-parameter is the calibration posterior implied by the surrogate, at a
-resolution no grid of a comparable evaluation budget could afford.
+The reported uncertainty is a posterior in the proper sense: once the
+search is done, a last GP is fit to every evaluated point and the
+likelihood of a parameter set is taken as that of Gaussian residuals of
+unknown variance, L ~ SS_res^(-n_eff/2), with SS_res deduced from the
+predicted score (core.visco_calibration.residual_fraction) and n_eff the
+number of independent residuals of the best fit (residual
+autocorrelation, core.visco_calibration.effective_sample_count). The prior
+is sampled densely and reweighted by this likelihood, by adaptive
+importance sampling on the surrogate (`_surrogate_posterior`) -- cheap,
+since it never touches the expensive forward model. (The weights used to
+be a softmax of the score with a temperature of 0.3 x the spread of the
+predicted scores over the box: the reported std did not depend on how
+sharp the fit was, and grew with the search box.)
 
 That same weighted posterior sample also gives a parameter *interdependence*
 matrix "for free" (`ViscoBayesianResult.param_correlation`): the weighted
@@ -209,6 +212,7 @@ Hypercube design (`n_init`) and the final posterior estimation
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Callable, Optional, Union
 
@@ -218,7 +222,8 @@ from scipy.stats import norm
 
 from core.gaussian_process import GaussianProcess, latin_hypercube
 from core.rheology_models import RheologyModel
-from core.visco_calibration import predict_pulse, pulse_correlation, DEFAULT_METRIC
+from core.visco_calibration import (predict_pulse, pulse_correlation, DEFAULT_METRIC, residual_fraction,
+                                    effective_sample_count, predict_pulse_full, aligned_fit, shift_scale)
 from core.parallel import run_map, check_cancelled
 
 ProgressCB = Optional[Callable[[int, int], None]]
@@ -395,7 +400,12 @@ class ViscoBayesianResult:
     pulse1: np.ndarray
     time2: np.ndarray
     pulse2: np.ndarray
-    predicted_pulse: np.ndarray
+    predicted_pulse: np.ndarray            # on time2 (same clock as time1)
+    effective_data_points: float = 0.0     # independent residuals of the best fit (see _surrogate_posterior)
+    posterior_ess: float = 0.0             # effective size of the weighted posterior sample
+    time_shift_s: float = 0.0              # best evaluation: measured pulse 2 later than predicted by this (s)
+    time_shift_std_s: float = 0.0          # posterior spread of that shift
+    tof_sigma_s: float = 0.0               # time-of-flight uncertainty used in the likelihood
 
 
 def _sample_scale(lo, hi, u, log_scale: bool):
@@ -542,30 +552,31 @@ def _assemble(u_free: np.ndarray, param_names: tuple[str, ...], layout: _Layout,
     return physical, hyper
 
 
-def _eval_point_task(context: dict, u: np.ndarray) -> tuple[float, Optional[np.ndarray]]:
+def _evaluate_candidate(u, param_names, layout, priors, model, pulse1, time1, pulse2, time2, density,
+                        radius, z1, damp, metric, max_shift):
+    """Forward model at one unit-cube point: (aligned score, time shift (s),
+    score at the real time, prediction at the real times, prediction
+    shifted by the fitted time shift), see core.visco_calibration.aligned_fit."""
+    values, _ = _assemble(u, param_names, layout, priors)
+    nu = float(values[0])
+    params = dict(zip(model.param_keys(), values[1:]))
+    t2 = np.asarray(time2, dtype=float)
+    grid, full = predict_pulse_full(pulse1, time1, nu, model, params, density, radius, z1, damp,
+                                    float(np.max(t2)) + max_shift)
+    score, shift, strict = aligned_fit(grid, full, pulse2, t2, metric, max_shift)
+    return float(score), float(shift), float(strict), np.interp(t2, grid, full), np.interp(t2 - shift, grid, full)
+
+
+def _eval_point_task(context: dict, u: np.ndarray):
     """core.parallel.run_map worker for the initial Latin-Hypercube
     sampling phase of `calibrate_bayesian` (see that function's docstring
     for why only this phase, not the adaptive search loop after it, is
-    parallelized). Returns `(score, predicted_pulse)` -- `predicted_pulse`
-    is `None` on a failed candidate, matching `eval_point`'s "scored 0.0,
-    not excluded" handling, just without the `nonlocal` bookkeeping (which
-    can't cross a process boundary) -- the caller re-derives
-    best_corr_seen/best_pulse_seen from these results once they're all
-    back in the main process."""
-    values, _ = _assemble(u, context["param_names"], context["layout"], context["priors"])
-    nu = float(values[0])
-    params = dict(zip(context["model"].param_keys(), values[1:]))
+    parallelized). Returns `_evaluate_candidate`'s tuple, or None on a
+    failed candidate (scored, not excluded, by the caller)."""
     try:
-        predicted = predict_pulse(
-            context["pulse1"], context["time1"], nu, context["model"], params,
-            context["density"], context["radius"], context["z1"], context["damp"],
-        )
-        corr = float(pulse_correlation(
-            predicted, context["pulse2"], context["time1"], context["time2"], metric=context["metric"],
-        ))
-    except Exception:  # noqa: BLE001 - matches eval_point: scored (not excluded) so the GP still learns "avoid this region"
-        return 0.0, None
-    return corr, predicted
+        return _evaluate_candidate(u, **context)
+    except Exception:  # noqa: BLE001 - scored (not excluded) so the GP still learns "avoid this region"
+        return None
 
 
 def _expected_improvement(u: np.ndarray, gp: GaussianProcess, best: float, xi: float = 0.01) -> np.ndarray:
@@ -675,6 +686,205 @@ def _propose_next_thompson(gp: GaussianProcess, dim: int, rng: np.random.Generat
     return candidates[int(np.argmax(sample))]
 
 
+def _best_fit_effective_count(predicted, pulse2, metric: str) -> float:
+    """Independent residuals of the best fit (core.visco_calibration.
+    effective_sample_count); for the Pearson metric the residual is the one
+    left after the best affine scaling of the prediction."""
+    meas = np.asarray(pulse2, dtype=float)
+    if predicted is None:
+        return float(max(len(meas) // 10, 2))
+    pred = np.asarray(predicted, dtype=float)
+    n = min(len(pred), len(meas))
+    pred, meas = pred[:n], meas[:n]
+    if metric != "r2":
+        a, b = np.polyfit(pred, meas, 1) if np.ptp(pred) > 0 else (0.0, float(np.mean(meas)))
+        pred = a * pred + b
+    return effective_sample_count(meas - pred)
+
+
+def _surrogate_posterior(log_like, dim: int, rng: np.random.Generator, n_samples: int = 20000,
+                         max_rounds: int = 8, target_ess_fraction: float = 0.2):
+    """Posterior sample (unit-cube points, normalized weights, effective
+    sample size) for the log-likelihood `log_like(u)` (u: (n, dim) array).
+
+    The prior is uniform on the unit cube (`_assemble` maps the cube onto
+    each parameter's prior). Round 0 samples the prior itself; while the
+    effective sample size stays below `target_ess_fraction` of the sample,
+    the next round samples a defensive mixture, 10 % prior + 90 % normal
+    fitted to the current weighted sample (covariance inflated x 1.5^2),
+    and weights by L / q. A sharp likelihood is thus resolved instead of
+    resting on the few prior draws that happen to fall in its peak."""
+    u = rng.uniform(size=(n_samples, dim))
+    log_w = log_like(u)
+    best = (None, None, -1.0)
+    for round_index in range(max_rounds):
+        w = np.exp(log_w - np.max(log_w))
+        w /= w.sum()
+        ess = float(1.0 / np.sum(w ** 2))
+        if ess > best[2]:
+            best = (u, w, ess)
+        if ess >= target_ess_fraction * n_samples or round_index == max_rounds - 1:
+            break
+        mean = w @ u
+        cov = (u - mean).T @ ((u - mean) * w[:, None])
+        cov = 1.5 ** 2 * cov + np.eye(dim) * 1e-8
+        # proposal: defensive mixture, the normal part truncated to the cube
+        n_norm = int(0.9 * n_samples)
+        draws = []
+        n_drawn = 0
+        while sum(len(d) for d in draws) < n_norm and n_drawn < 50 * n_norm:
+            cand = rng.multivariate_normal(mean, cov, size=n_norm)
+            n_drawn += n_norm
+            draws.append(cand[np.all((cand >= 0) & (cand <= 1), axis=1)])
+        inside = np.concatenate(draws)[:n_norm] if draws else np.empty((0, dim))
+        mass = max(sum(len(d) for d in draws) / max(n_drawn, 1), 1e-12)        # normal mass inside the cube
+        u = np.vstack([inside, rng.uniform(size=(n_samples - len(inside), dim))])
+        diff = u - mean
+        inv = np.linalg.inv(cov)
+        _sign, logdet = np.linalg.slogdet(cov)
+        log_normal = -0.5 * np.einsum("ij,jk,ik->i", diff, inv, diff) - 0.5 * (dim * np.log(2 * np.pi) + logdet)
+        q = 0.1 + 0.9 * np.exp(log_normal) / mass
+        log_w = log_like(u) - np.log(q)
+    return best
+
+
+def _laplace_posterior(theta_best: dict, param_names, priors, model, pulse1, time1, pulse2, time2, density,
+                       radius, z1, damp, metric, max_shift, tof_sigma_s, rng, n_samples: int = 20000,
+                       max_iter: int = 8):
+    """Posterior of the free physical parameters by a Laplace (Gauss-Newton)
+    approximation around the maximum of the likelihood, computed with the
+    forward model itself (not the surrogate):
+
+        -log L = |r|^2 / (2 s^2 n / n_eff) + shift^2 / (2 tof_sigma^2)
+
+    r the residual of pulse 2 after the fitted time shift (after the best
+    affine scaling for the Pearson metric), s^2 = SS_res / (n - p) at the
+    optimum and n_eff the number of independent residuals. Parameters are
+    handled as z = log(value) (moduli, viscosities) or value (nu). Starting
+    from the best evaluated point, Levenberg-Marquardt steps reach the
+    optimum; the covariance is the inverse Gauss-Newton Hessian. Samples
+    are drawn from that normal and weighted by the prior (indicator of the
+    box for a uniform prior, its density otherwise).
+
+    Returns a dict (samples (n, len(param_names)), weights, ess, theta,
+    score, shift, strict pulse, n_eff), or None if the problem is
+    degenerate (the caller then keeps the surrogate posterior)."""
+    free = [n for n in param_names if priors[n].kind != PRIOR_FIXED]
+    if not free:
+        return None
+    logs = np.array([n != "nu" for n in free])
+    t2 = np.asarray(time2, dtype=float)
+    meas = np.asarray(pulse2, dtype=float)
+
+    def to_theta(z):
+        th = dict(theta_best)
+        for k, name in enumerate(free):
+            th[name] = float(np.exp(z[k]) if logs[k] else z[k])
+        return th
+
+    def forward(z):
+        th = to_theta(z)
+        params = {k: th[k] for k in model.param_keys()}
+        grid, full = predict_pulse_full(pulse1, time1, th["nu"], model, params, density, radius, z1, damp,
+                                        float(np.max(t2)) + max_shift)
+        score, shift, strict = aligned_fit(grid, full, meas, t2, metric, max_shift)
+        from scipy.interpolate import CubicSpline
+        spline = CubicSpline(grid, full)
+        pred = spline(t2 - shift)
+        if metric != "r2":
+            a, b = np.polyfit(pred, meas, 1) if np.ptp(pred) > 0 else (0.0, float(np.mean(meas)))
+            pred = a * pred + b
+        return meas - pred, shift, score, spline(t2)
+
+    z = np.array([np.log(theta_best[n]) if logs[k] else theta_best[n] for k, n in enumerate(free)], float)
+    try:
+        r, shift, score, strict = forward(z)
+    except Exception:  # noqa: BLE001
+        return None
+    n = len(r)
+    p = len(free)
+    n_eff = effective_sample_count(r)
+    sig2 = max(float(np.dot(r, r)) / max(n - p, 1), 1e-300) * n / n_eff
+
+    def wres(r_, shift_):
+        return np.concatenate([r_ / math.sqrt(sig2), [shift_ / tof_sigma_s]])
+
+    w = wres(r, shift)
+    lam = 1e-3
+    step = 1e-4
+    J = None
+    for _ in range(max_iter):
+        J = np.empty((len(w), p))
+        try:
+            for k in range(p):
+                dz = np.zeros(p)
+                dz[k] = step
+                rk, sk, _, _ = forward(z + dz)
+                J[:, k] = (wres(rk, sk) - w) / step
+        except Exception:  # noqa: BLE001
+            return None
+        H = J.T @ J
+        g = J.T @ w
+        improved = False
+        for _try in range(8):
+            delta = -np.linalg.solve(H + lam * np.diag(np.diag(H) + 1e-12), g)
+            try:
+                r1, s1, sc1, st1 = forward(z + delta)
+            except Exception:  # noqa: BLE001
+                lam *= 10
+                continue
+            w1 = wres(r1, s1)
+            if w1 @ w1 < w @ w:
+                z, w, r, shift, score, strict = z + delta, w1, r1, s1, sc1, st1
+                lam = max(lam / 10, 1e-9)
+                improved = True
+                break
+            lam *= 10
+        if not improved or np.max(np.abs(delta)) < 1e-6:
+            break
+    # noise level and independent residuals of the converged fit, then the
+    # Gauss-Newton Hessian with them
+    n_eff = effective_sample_count(r)
+    sig2 = max(float(np.dot(r, r)) / max(n - p, 1), 1e-300) * n / n_eff
+    w = wres(r, shift)
+    try:
+        for k in range(p):
+            dz = np.zeros(p)
+            dz[k] = step
+            rk, sk, _, _ = forward(z + dz)
+            J[:, k] = (wres(rk, sk) - w) / step
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        cov = np.linalg.inv(J.T @ J)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(cov)) or np.any(np.diag(cov) <= 0):
+        return None
+    zs = rng.multivariate_normal(z, cov, size=n_samples)
+    thetas = np.where(logs, np.exp(zs), zs)
+    weights = np.ones(n_samples)
+    for k, name in enumerate(free):
+        spec = priors[name]
+        th = thetas[:, k]
+        if spec.kind == PRIOR_UNIFORM:
+            weights *= (th >= min(spec.lo, spec.hi)) & (th <= max(spec.lo, spec.hi))
+        elif spec.kind == PRIOR_GAUSSIAN:
+            weights *= norm.pdf(th, loc=spec.mean, scale=spec.std) * (th if logs[k] else 1.0)
+        elif spec.kind == PRIOR_LOGNORMAL:
+            weights *= norm.pdf(np.log(th), loc=np.log(spec.mean), scale=np.log(spec.std)) * (1.0 if logs[k] else 1.0 / th)
+    if weights.sum() <= 0:
+        return None
+    weights = weights / weights.sum()
+    X = np.empty((n_samples, len(param_names)))
+    th_hat = to_theta(z)
+    for j, name in enumerate(param_names):
+        X[:, j] = thetas[:, free.index(name)] if name in free else th_hat[name]
+    log_like = -0.5 * n * math.log(max(float(np.dot(r, r)), 1e-300)) - 0.5 * (shift / tof_sigma_s) ** 2
+    return dict(samples=X, weights=weights, ess=float(1.0 / np.sum(weights ** 2)), theta=th_hat,
+                score=float(score), shift=float(shift), strict=strict, n_eff=float(n_eff), log_like=log_like)
+
+
 def calibrate_bayesian(
     pulse1: np.ndarray, time1: np.ndarray, pulse2: np.ndarray, time2: np.ndarray,
     radius: float, density: float, z1: float, damp: float,
@@ -684,6 +894,7 @@ def calibrate_bayesian(
     seed: int = 0, metric: str = DEFAULT_METRIC, progress_cb: ProgressCB = None,
     n_workers: int = 1, acquisition: str = ACQ_EI,
     cancel_check: Optional[Callable[[], bool]] = None,
+    tof_sigma_s: Optional[float] = None,
 ) -> ViscoBayesianResult:
     """Bayesian-optimization calibration of `model`'s parameters (plus the
     Poisson ratio `nu`, always present regardless of model).
@@ -765,7 +976,7 @@ def calibrate_bayesian(
         fixed_values, _ = _assemble(np.zeros(0), param_names, layout, priors)
         nu = float(fixed_values[0])
         params = dict(zip(model.param_keys(), fixed_values[1:]))
-        predicted = predict_pulse(pulse1, time1, nu, model, params, density, radius, z1, damp)
+        predicted = predict_pulse(pulse1, time1, nu, model, params, density, radius, z1, damp, time2=time2)
         corr = float(pulse_correlation(predicted, pulse2, time1, time2, metric=metric))
         means = dict(zip(param_names, fixed_values))
         if progress_cb:
@@ -784,38 +995,46 @@ def calibrate_bayesian(
             time1=time1, pulse1=pulse1, time2=time2, pulse2=pulse2, predicted_pulse=predicted,
         )
 
-    # Tracks the predicted pulse of the best point actually evaluated so
-    # far, so the final result can reuse it instead of paying for one more
-    # root-search later (see the comment above `predicted_pulse` below for
-    # why that extra call was a problem, not just a redundant one).
-    best_pulse_seen = None
-    best_corr_seen = -np.inf
+    # Each candidate gives a shape/amplitude score after the best time
+    # shift, and that shift: the time of flight is a measurement of its own
+    # (uncertainty `tof_sigma_s`), so it stays in the fit while the
+    # objective the search climbs stays smooth (a strict comparison at the
+    # real time is needle-shaped in the moduli). Search objective:
+    # score - 0.5 ln(1 + (shift / T)^2), T a quarter period of the pulse
+    # (quadratic near 0, never flat far from it); shifts are searched over
+    # half the pulse-2 window.
+    dt1 = float(np.median(np.diff(np.asarray(time1, dtype=float))))
+    t_scale = shift_scale(pulse1, time1)
+    t2_arr = np.asarray(time2, dtype=float)
+    max_shift = max(4.0 * t_scale, 0.5 * float(t2_arr[-1] - t2_arr[0]))
+    if tof_sigma_s is None:
+        tof_sigma_s = 0.5 * dt1
+    eval_context = dict(param_names=param_names, layout=layout, priors=priors, model=model,
+                        pulse1=pulse1, time1=time1, pulse2=pulse2, time2=time2, density=density,
+                        radius=radius, z1=z1, damp=damp, metric=metric, max_shift=max_shift)
+    best_seen = {"objective": -np.inf, "strict": None, "shifted": None}
+    scores, shifts = [], []
+
+    def _record(out):
+        if out is None:
+            scores.append(0.0)
+            shifts.append(max_shift)
+            return -1.0 - 0.5 * math.log1p((max_shift / t_scale) ** 2)
+        score, shift, _strict, pred_strict, pred_shifted = out
+        scores.append(score)
+        shifts.append(shift)
+        objective = score - 0.5 * math.log1p((shift / t_scale) ** 2)
+        if objective > best_seen["objective"]:
+            best_seen.update(objective=objective, strict=pred_strict, shifted=pred_shifted)
+        return objective
 
     def eval_point(u: np.ndarray) -> float:
-        nonlocal best_pulse_seen, best_corr_seen
-        values, _ = _assemble(u, param_names, layout, priors)
-        nu = float(values[0])
-        params = dict(zip(model.param_keys(), values[1:]))
-        try:
-            predicted = predict_pulse(pulse1, time1, nu, model, params, density, radius, z1, damp)
-            corr = float(pulse_correlation(predicted, pulse2, time1, time2, metric=metric))
-        except Exception:  # noqa: BLE001 - matches the old calibrate()'s handling of a failed candidate, but
-            return 0.0      # scored (not excluded) so the GP still learns "avoid this region"
-        if corr > best_corr_seen:
-            best_corr_seen = corr
-            best_pulse_seen = predicted
-        return corr
+        return _record(_eval_point_task(eval_context, u))
 
     U = latin_hypercube(n_init, dim, rng)
     y = np.empty(n_init)
 
     if n_workers > 1 and n_init > 1:
-        lhs_context = dict(
-            param_names=param_names, layout=layout, priors=priors, model=model,
-            pulse1=pulse1, time1=time1, pulse2=pulse2, time2=time2,
-            density=density, radius=radius, z1=z1, damp=damp, metric=metric,
-        )
-
         def _report_lhs_progress(done, _n_init):
             # `total` here is the *whole* search budget (n_init + n_iter),
             # matching every other progress_cb call in this function --
@@ -825,18 +1044,11 @@ def calibrate_bayesian(
 
         raw = run_map(
             _eval_point_task, [U[i] for i in range(n_init)], n_workers=n_workers,
-            context=lhs_context, progress_callback=_report_lhs_progress,
+            context=eval_context, progress_callback=_report_lhs_progress,
         )
         check_cancelled(cancel_check)
-        for i, value, err in raw:
-            if err is not None:
-                y[i] = 0.0
-                continue
-            corr, predicted = value
-            y[i] = corr
-            if corr > best_corr_seen:
-                best_corr_seen = corr
-                best_pulse_seen = predicted
+        for i, value, err in sorted(raw, key=lambda r: r[0]):
+            y[i] = _record(None if err is not None else value)
     else:
         for i in range(n_init):
             check_cancelled(cancel_check)
@@ -870,10 +1082,13 @@ def calibrate_bayesian(
                 progress_cb(total, total)
             break
 
+    scores = np.asarray(scores, dtype=float)
+    shifts = np.asarray(shifts, dtype=float)
+    best_pulse_seen = best_seen["strict"]
     best_idx = int(np.argmax(y))
     best_values, _ = _assemble(U[best_idx], param_names, layout, priors)
     best_params = dict(zip(param_names, best_values))
-    best_corr = float(y[best_idx])
+    best_corr = float(scores[best_idx])
     converged_at = int(np.argmax(history_best))
 
     # Every point the search actually evaluated (LHS init + BO iterations),
@@ -886,28 +1101,73 @@ def calibrate_bayesian(
     evaluated_params = {name: evaluated_values[:, i] for i, name in enumerate(param_names)}
     if layout.hyper_names:
         evaluated_params.update({name: evaluated_hyper[:, i] for i, name in enumerate(layout.hyper_names)})
-    evaluated_scores = y.copy()
+    evaluated_scores = scores.copy()
 
-    # Final surrogate posterior: fit one last GP on every evaluated point,
-    # then estimate p(theta | data) by densely sampling each free
-    # parameter's *prior* (uniform across its box, or its own Gaussian --
-    # see _sample_free) -- cheap, since it never touches the forward model
-    # -- and weighting each sample by a softmax of the surrogate's
-    # predicted correlation. That is a self-normalized-importance-sampling
-    # estimate of posterior ~ prior * likelihood (the module docstring's
-    # "PRIORS" section spells out why this is what actually narrows the
-    # reported uncertainty for a Gaussian prior, instead of only shifting
-    # where in a flat box the search happens to concentrate).
-    gp = GaussianProcess(n_restarts=6, random_state=seed)
-    gp.fit(U, y)
-    n_posterior = 20000
-    U_post = rng.uniform(size=(n_posterior, dim))
-    mean_post, _ = gp.predict(U_post)
-    temperature = max(float(np.std(mean_post)), 1e-6) * 0.3
-    weights = np.exp((mean_post - mean_post.max()) / temperature)
-    weights /= weights.sum()
+    # Final surrogate posterior. The likelihood of a parameter set is that
+    # of Gaussian residuals of unknown variance (integrated out, Jeffreys
+    # prior): L ~ SS_res^(-n_eff/2), SS_res = SS_tot * residual_fraction(score)
+    # and n_eff the number of independent residuals of the best fit -- the
+    # data, not the search box, set how sharp the posterior is. It is
+    # sampled from the prior (the unit cube maps onto it) by adaptive
+    # importance sampling on the last GP's predicted score
+    # (_surrogate_posterior). The weights used to be a softmax of the score
+    # with a temperature of 0.3 x the spread of the scores over the box:
+    # the reported std ignored the data and scaled with the box.
+    # Posterior: log L = -(n_eff/2) ln residual_fraction(score) - (shift/tof_sigma)^2 / 2,
+    # each of score and shift interpolated by its own GP.
+    gp_score = GaussianProcess(n_restarts=6, random_state=seed)
+    gp_score.fit(U, scores)
+    gp_shift = GaussianProcess(n_restarts=6, random_state=seed + 1)
+    gp_shift.fit(U, shifts)
+    n_eff = _best_fit_effective_count(best_seen["shifted"], pulse2, metric)
+    observed = np.array([residual_fraction(float(v), metric) for v in scores])
+    positive = observed[observed > 0]
+    frac_floor = 0.5 * float(positive.min()) if len(positive) else 1e-12
 
+    def _log_like(u):
+        sc = np.atleast_1d(gp_score.predict(u)[0])
+        frac = 1.0 - sc if metric == "r2" else 1.0 - sc ** 2
+        sh = np.atleast_1d(gp_shift.predict(u)[0])
+        return -0.5 * n_eff * np.log(np.maximum(frac, frac_floor)) - 0.5 * (sh / tof_sigma_s) ** 2
+
+    U_post, weights, posterior_ess = _surrogate_posterior(_log_like, dim, rng)
+    mean_post = gp_score.predict(U_post)[0]
+    post_shift = gp_shift.predict(U_post)[0]
     X_post, Hyper_post = _assemble(U_post, param_names, layout, priors)
+
+    # Without hyperpriors (the usual case) the posterior of the physical
+    # parameters comes from the forward model itself (_laplace_posterior):
+    # the surrogate is good at locating the optimum, not at resolving a peak
+    # as sharp as a well-measured pulse gives. The surrogate posterior above
+    # is kept for hyperpriors and as a fallback.
+    # Started from the three best (distinct) evaluated points: the
+    # likelihood can have several local maxima (a time of flight off by one
+    # period of the pulse), the highest one is kept.
+    laplace = None
+    if not layout.hyper_names:
+        order = np.argsort(-y)
+        starts = []
+        for idx in order:
+            if all(np.max(np.abs(U[idx] - U[j])) > 0.05 for j in starts):
+                starts.append(int(idx))
+            if len(starts) == 3:
+                break
+        for idx in starts:
+            vals, _ = _assemble(U[idx], param_names, layout, priors)
+            cand = _laplace_posterior(dict(zip(param_names, vals)), param_names, priors, model, pulse1, time1,
+                                      pulse2, time2, density, radius, z1, damp, metric, max_shift, tof_sigma_s, rng)
+            if cand is not None and (laplace is None or cand["log_like"] > laplace["log_like"]):
+                laplace = cand
+    if laplace is not None:
+        X_post, weights, posterior_ess = laplace["samples"], laplace["weights"], laplace["ess"]
+        Hyper_post = np.empty((len(X_post), 0))
+        mean_post = np.full(len(X_post), laplace["score"])
+        post_shift = np.full(len(X_post), laplace["shift"])
+        best_params = dict(laplace["theta"])
+        best_corr = laplace["score"]
+        best_pulse_seen = laplace["strict"]
+        n_eff = laplace["n_eff"]
+        shifts[best_idx] = laplace["shift"]
     means_arr = np.average(X_post, axis=0, weights=weights)
     stds_arr = np.sqrt(np.average((X_post - means_arr) ** 2, axis=0, weights=weights))
     means = dict(zip(param_names, means_arr))
@@ -969,7 +1229,7 @@ def calibrate_bayesian(
     if predicted_pulse is None:  # only if every single evaluation failed
         predicted_pulse = predict_pulse(
             pulse1, time1, best_params["nu"], model,
-            {k: best_params[k] for k in model.param_keys()}, density, radius, z1, damp,
+            {k: best_params[k] for k in model.param_keys()}, density, radius, z1, damp, time2=time2,
         )
 
     return ViscoBayesianResult(
@@ -982,4 +1242,8 @@ def calibrate_bayesian(
         n_evaluations=n_done, converged_at=converged_at,
         history_best=np.array(history_best),
         time1=time1, pulse1=pulse1, time2=time2, pulse2=pulse2, predicted_pulse=predicted_pulse,
+        effective_data_points=n_eff, posterior_ess=posterior_ess,
+        time_shift_s=float(shifts[best_idx]), time_shift_std_s=float(np.sqrt(np.average(
+            (post_shift - np.average(post_shift, weights=weights)) ** 2, weights=weights))),
+        tof_sigma_s=float(tof_sigma_s),
     )

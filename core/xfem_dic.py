@@ -838,7 +838,7 @@ def fit_xfem_dic_frame(ref_image: np.ndarray, def_image: np.ndarray, mesh: Q4Mes
                         stall_patience: int = 5, stall_rtol: float = 1e-3,
                         r_min_px: float = 0.0, r_max_px: float | None = None,
                         estimate_uncertainty: bool = False,
-                        fit_singular_term: bool = True) -> XfemDicFitResult:
+                        fit_singular_term: bool = False) -> XfemDicFitResult:
     """Fits the background+Heaviside+singular displacement model described
     in this module's docstring to one reference/deformed image pair, by
     forward-additive Gauss-Newton directly against grey levels (no
@@ -1509,7 +1509,8 @@ def refit_k_from_fitted_field(fit: XfemDicFitResult, path_xy: np.ndarray, path_s
                               tip_xy, tangent_xy, kappa: float, mu_pa: float, pixel_size_mm: float,
                               r_enrich_px: float, r_min_px: float, r_max_px: float,
                               method: str = "ring_affine", tip_offset_px: float = 0.0,
-                              flank_exclusion_deg: float = 15.0, grid_step_px: float = 2.0):
+                              flank_exclusion_deg: float = 15.0, grid_step_px: float = 2.0,
+                              crack_speed_m_s: float = 0.0, shear_wave_speed_m_s: float | None = None):
     """Returns a copy of `fit` whose K_I/K_II (and stderr) come from the SAME ring fit
     (core.crack_k1c.fit_k_single_frame, window `r_min_px..r_max_px`, optional `tip_offset_px` along the
     tangent, `method` in K_FIELD_METHODS) that the direct method applies to the subset-DIC field --
@@ -1539,7 +1540,8 @@ def refit_k_from_fitted_field(fit: XfemDicFitResult, path_xy: np.ndarray, path_s
     try:
         res = fit_k_single_frame(
             u, v, gx, gy, centre, tangent, kappa, mu_pa, pixel_size_mm, float(r_min_px), float(r_max_px),
-            flank_exclusion_deg, include_t_stress=(method == "ring_t"), include_affine=(method == "ring_affine"))
+            flank_exclusion_deg, include_t_stress=(method == "ring_t"), include_affine=(method == "ring_affine"),
+            crack_speed_m_s=crack_speed_m_s, shear_wave_speed_m_s=shear_wave_speed_m_s)
     except Exception as exc:  # noqa: BLE001 - K1cError/ValueError: report as a failed K, not a crash
         return replace(fit, K_I_pa_sqrt_m=None, K_II_pa_sqrt_m=None, error=f"K from fitted field: {exc}",
                        k_source="field_ring:" + method)
@@ -1565,7 +1567,7 @@ class XfemDicFieldGrid:
     eyy: np.ndarray  # (ny, nx)
     exy: np.ndarray  # (ny, nx) TENSOR shear strain (half the engineering gamma_xy) --
                       # matches core/dic_processing.py's own `_grid_strain` convention
-    eps_eq: np.ndarray  # (ny, nx) von Mises equivalent strain (plane-strain assumption)
+    eps_eq: np.ndarray  # (ny, nx) von Mises equivalent strain (incompressibility, ezz = -(exx + eyy))
     # Derived from exx/eyy/exy in __post_init__ (so a point masked to NaN in
     # the strains is NaN here too): max / min in-plane principal strain and
     # max in-plane shear strain (e1 - e2)/2 -- see core/dic_fields.py.
@@ -1901,7 +1903,7 @@ def _search_best_tip_s(ref_image, def_image, roi_half_width_px: float, element_s
                 ref_image, def_image, cand_mesh, path_xy, path_s, cand_tip_xy, s, cand_tangent,
                 kappa, mu_pa, pixel_size_mm, r_enrich_px, sample_step_px=sample_step_px,
                 initial_uv_fn=initial_uv_fn, r_min_px=r_min_px, r_max_px=r_max_px,
-                max_iterations=max_iterations,
+                max_iterations=max_iterations, fit_singular_term=True,   # tip search: residual only, K not used
             )
         except XfemDicError:
             continue
@@ -2121,7 +2123,7 @@ def _search_tip_s_by_heaviside_jump(ref_image, def_image, roi_half_width_px: flo
                 ref_image, def_image, mesh, path_xy, path_s, tip_xy, s, tangent,
                 kappa, mu_pa, pixel_size_mm, r_enrich_px, sample_step_px=sample_step_px,
                 initial_uv_fn=initial_uv_fn, r_min_px=r_min_px, r_max_px=r_max_px,
-                max_iterations=max_iterations,
+                max_iterations=max_iterations, fit_singular_term=True,   # tip search: residual only, K not used
             )
         except XfemDicError:
             return None
@@ -2189,8 +2191,9 @@ def compute_xfem_dic_time_series(tip_result, get_frame, reference_source_frame_i
                                   position_window_px: float | None = None,
                                   estimate_uncertainty: bool = False,
                                   cancel_check=None,
-                                  k_from_field: bool = False, k_field_method: str = "ring_affine",
-                                  k_tip_offset_px: float = 0.0) -> XfemDicTimeSeries:
+                                  k_from_field: bool = True, k_field_method: str = "ring_affine",
+                                  k_tip_offset_px: float = 0.0,
+                                  density_kg_m3: float | None = None) -> XfemDicTimeSeries:
     """Fits K_I(t)/K_II(t) directly from raw images at every requested
     frame of `tip_result` (a core.crack_tip_tracking.TipTrackResult -- run
     Stage 3 first, exactly as core.crack_k1c.compute_k_time_series does).
@@ -2410,6 +2413,9 @@ def compute_xfem_dic_time_series(tip_result, get_frame, reference_source_frame_i
 
     kappa = kolosov_kappa(poisson_ratio, plane_stress)
     mu = shear_modulus(young_modulus_pa, poisson_ratio)
+    from core.crack_k1c import frame_crack_speeds
+    crack_speeds, shear_speed = frame_crack_speeds(tip_result.times, tip_result.arc_length_s, pixel_size_mm,
+                                                   young_modulus_pa, poisson_ratio, density_kg_m3)
     effective_r_max_px = float(r_enrich_px if r_max_px is None else r_max_px)
 
     tangent_sign = 1.0
@@ -2607,7 +2613,8 @@ def compute_xfem_dic_time_series(tip_result, get_frame, reference_source_frame_i
                 fit = refit_k_from_fitted_field(
                     fit, tip_result.path_positions, tip_result.path_arc_length, tip_xy, tangent, kappa, mu,
                     pixel_size_mm, r_enrich_px, r_min_px, effective_r_max_px,
-                    method=k_field_method, tip_offset_px=k_tip_offset_px)
+                    method=k_field_method, tip_offset_px=k_tip_offset_px,
+                    crack_speed_m_s=float(crack_speeds[i]), shear_wave_speed_m_s=shear_speed)
 
         samples.append(XfemDicFrameSample(
             frame_order_index=i, source_frame_index=source_idx, time_s=float(tip_result.times[i]),

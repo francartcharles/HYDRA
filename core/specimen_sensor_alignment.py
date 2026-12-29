@@ -42,9 +42,16 @@ def specimen_sensor_delay_shpb(
     input_gage_position: float, c0_input_bar: float,
     sample_length: float, c0_sample: float,
     use_platens: bool = False, platens_length: float = 0.0, c0_platens: float = 0.0,
+    include_half_specimen: bool = True,
 ) -> DelayBreakdown:
+    """`include_half_specimen`: add the half-specimen transit L / (2 c)
+    ("follow the wave front" time convention, the original one). Without it
+    ("same instant" convention) the sensor is read at the instant the wave
+    reaches the specimen's input face, i.e. at the same physical instant as
+    the forces, stresses and strains of the processing (whose t = 0 is that
+    arrival)."""
     bar_term = input_gage_position / c0_input_bar
-    specimen_term = sample_length / (2 * c0_sample)
+    specimen_term = sample_length / (2 * c0_sample) if include_half_specimen else 0.0
     platen_term = platens_length / c0_platens if use_platens and c0_platens else 0.0
     return DelayBreakdown(bar_term=bar_term, platen_term=platen_term, specimen_term=specimen_term,
                            total=bar_term + platen_term + specimen_term)
@@ -76,6 +83,7 @@ def specimen_sensor_cut_points_shpb(
     platens_length_pa: np.ndarray | None = None,
     platens_elastic_modulus_pa: np.ndarray | None = None,
     platens_density_pa: np.ndarray | None = None,
+    include_half_specimen: bool = True,
 ) -> np.ndarray:
     """Per-Monte-Carlo-draw version of `specimen_sensor_delay_shpb`'s cut
     point (`xd1 + dt.total`).
@@ -107,6 +115,7 @@ def specimen_sensor_cut_points_shpb(
             input_gage_position=input_gage_position_pa[d], c0_input_bar=c0_input_bar_pa[d],
             sample_length=sample_length_pa[d], c0_sample=c0_sample,
             use_platens=use_platens, platens_length=platens_length, c0_platens=c0_platens,
+            include_half_specimen=include_half_specimen,
         )
         cut_points[d] = xd1 + dt.total
     return cut_points

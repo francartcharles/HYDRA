@@ -22,9 +22,10 @@ VERTICAL / HORIZONTAL STRIPES in the strain maps:
   strain over a 21 px subset is a 1 px stretch), which adds a position-
   dependent error that depends on the speckle in each subset.
 
-The affine IC-GN fit interpolates the deformed image with a cubic kernel and
+The affine IC-GN fit interpolates the deformed image with a cubic B-spline
+(exact sub-pixel positions, see SplineFrame) and
 adjusts displacement AND its first gradient inside each subset, which removes
-both. All functions are pure numpy/OpenCV, no Qt.
+both. All functions are pure numpy/scipy, no Qt.
 """
 from __future__ import annotations
 
@@ -32,8 +33,46 @@ import functools
 
 import cv2
 import numpy as np
+from scipy import ndimage
 
 _FLAT_EPS = 1e-6
+
+
+class SplineFrame:
+    """A frame ready for exact sub-pixel sampling: its cubic B-spline
+    coefficients, computed ONCE per frame (`spline_frame`) and shared by every
+    subset refined on it.
+
+    Why not cv2.remap(..., INTER_CUBIC), used before: OpenCV quantizes the
+    fractional part of the sampling positions to 1/32 px (INTER_BITS = 5) and
+    its cubic kernel is not interpolating to the same accuracy. On a speckle
+    image shifted by a known sub-pixel amount, IC-GN then came out biased by
+    ~0.03 px (0.339 px found for 0.370 px), with a period of 1 px -- the same
+    order as the displacement jumps the crack analysis measures. With the
+    B-spline below (scipy.ndimage, exact positions) the same algorithm
+    recovers the shift to ~1e-4 px."""
+    __slots__ = ("coef", "shape")
+
+    def __init__(self, frame_f: np.ndarray):
+        frame = np.asarray(frame_f, dtype=np.float64)
+        self.shape = frame.shape
+        self.coef = ndimage.spline_filter(frame, order=3, mode="nearest")
+
+
+def spline_frame(frame_f) -> SplineFrame:
+    """`frame_f` as a SplineFrame (unchanged if it already is one)."""
+    return frame_f if isinstance(frame_f, SplineFrame) else SplineFrame(frame_f)
+
+
+def _sample(frame, mx: np.ndarray, my: np.ndarray) -> np.ndarray:
+    """Frame values at the (x = column, y = row) positions mx, my (any shape),
+    by cubic B-spline interpolation at the exact positions; positions outside
+    the frame take the nearest edge value (as cv2.BORDER_REPLICATE did)."""
+    sf = spline_frame(frame)
+    shape = np.shape(mx)
+    coords = np.vstack([np.ravel(my), np.ravel(mx)])
+    out = ndimage.map_coordinates(sf.coef, coords, order=3, mode="nearest", prefilter=False)
+    return out.reshape(shape)
 
 
 @functools.lru_cache(maxsize=16)
@@ -98,6 +137,7 @@ def refine_icgn(frame_f: np.ndarray, tpl: IcgnTemplate, u0: float, v0: float,
     converge to something plausible, in which case the caller should keep its
     initial estimate (u, v are then (u0, v0))."""
     size, n = tpl.size, tpl.size * tpl.size
+    frame_f = spline_frame(frame_f)   # B-spline coefficients once, for every iteration (see SplineFrame)
     cxi = tpl.x0 + (size - 1) / 2.0
     cyi = tpl.y0 + (size - 1) / 2.0
     xi, eta = tpl.xi.astype(np.float64), tpl.eta.astype(np.float64)
@@ -106,9 +146,9 @@ def refine_icgn(frame_f: np.ndarray, tpl: IcgnTemplate, u0: float, v0: float,
     a = np.array([[1.0, 0.0, u0], [0.0, 1.0, v0], [0.0, 0.0, 1.0]])
     last_c = None
     for _ in range(max_iter):
-        mx = (cxi + a[0, 0] * xi + a[0, 1] * eta + a[0, 2]).astype(np.float32).reshape(size, size)
-        my = (cyi + a[1, 0] * xi + a[1, 1] * eta + a[1, 2]).astype(np.float32).reshape(size, size)
-        cur = cv2.remap(frame_f, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE).ravel()
+        mx = (cxi + a[0, 0] * xi + a[0, 1] * eta + a[0, 2]).reshape(size, size)
+        my = (cyi + a[1, 0] * xi + a[1, 1] * eta + a[1, 2]).reshape(size, size)
+        cur = _sample(frame_f, mx, my).ravel()
         fm = cur - cur.mean()
         df = float(np.sqrt(np.dot(fm, fm)))
         if df < _FLAT_EPS * n + 1e-9:
@@ -127,9 +167,9 @@ def refine_icgn(frame_f: np.ndarray, tpl: IcgnTemplate, u0: float, v0: float,
             break
     u, v = float(a[0, 2]), float(a[1, 2])
     # final criterion at the converged warp
-    mx = (cxi + a[0, 0] * xi + a[0, 1] * eta + a[0, 2]).astype(np.float32).reshape(size, size)
-    my = (cyi + a[1, 0] * xi + a[1, 1] * eta + a[1, 2]).astype(np.float32).reshape(size, size)
-    cur = cv2.remap(frame_f, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE).ravel()
+    mx = (cxi + a[0, 0] * xi + a[0, 1] * eta + a[0, 2]).reshape(size, size)
+    my = (cyi + a[1, 0] * xi + a[1, 1] * eta + a[1, 2]).reshape(size, size)
+    cur = _sample(frame_f, mx, my).ravel()
     fm = cur - cur.mean()
     df = float(np.sqrt(np.dot(fm, fm)))
     if df < _FLAT_EPS * n + 1e-9:
@@ -143,7 +183,7 @@ def refine_icgn(frame_f: np.ndarray, tpl: IcgnTemplate, u0: float, v0: float,
 
 # ---------------------------------------------------------------------------
 # Batched version: many subsets of the same size refined together. Same maths
-# as `refine_icgn`, but one cv2.remap call and a few numpy einsums per
+# as `refine_icgn`, but one spline-sampling call and a few numpy einsums per
 # iteration for the whole batch instead of Python-level work per subset
 # (an order of magnitude faster, and the numpy / OpenCV calls release the GIL
 # so batches can be spread over threads).
@@ -169,10 +209,8 @@ def _sample_batch(frame_f, b: IcgnBatch, rows, a):
     size, k = b.size, len(rows)
     mx = (b.cx[rows, None] + a[:, 0, 0, None] * b.xi + a[:, 0, 1, None] * b.eta + a[:, 0, 2, None])
     my = (b.cy[rows, None] + a[:, 1, 0, None] * b.xi + a[:, 1, 1, None] * b.eta + a[:, 1, 2, None])
-    cur = cv2.remap(frame_f, mx.astype(np.float32).reshape(k * size, size),
-                    my.astype(np.float32).reshape(k * size, size),
-                    cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-    return cur.reshape(k, size * size)
+    cur = _sample(frame_f, mx, my)          # exact positions (float64), see SplineFrame
+    return cur.reshape(k, size * size).astype(np.float32)
 
 
 def _normalize_batch(cur, n):
@@ -190,6 +228,7 @@ def refine_batch(frame_f: np.ndarray, b: IcgnBatch, rows, u0, v0,
     (u, v, zncc, ok) arrays; where `ok` is False, (u, v) = (u0, v0) and the
     caller should keep its own estimate."""
     rows = np.asarray(rows, dtype=int)
+    frame_f = spline_frame(frame_f)   # pass a SplineFrame to share it between batches of the same frame
     u0 = np.asarray(u0, dtype=float)
     v0 = np.asarray(v0, dtype=float)
     k, n = len(rows), b.size * b.size

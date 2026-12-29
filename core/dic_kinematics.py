@@ -15,12 +15,11 @@ and `np.gradient`'s central-difference scheme means that only the
 frame(s) immediately adjacent to the loss are affected -- not the whole
 sequence.
 
-Von Mises equivalent strain/strain-rate both use the same plane-strain
-approximation: the out-of-plane strain ezz is taken as 0, since a single
-2D camera view never measures it (a true 3D-DIC or stereo setup would
-give ezz directly). This is the standard, simplest assumption for 2D
-DIC and is clearly documented at the point of use (`von_mises_strain`)
-rather than silently baked in.
+Von Mises equivalent strain/strain-rate both take the out-of-plane strain
+from incompressibility, ezz = -(exx + eyy), since a single 2D camera view
+never measures it (a true 3D-DIC or stereo setup would give ezz directly).
+This is the usual convention of 2D DIC software for the von Mises strain;
+it is documented at the point of use (`von_mises_strain`).
 """
 from __future__ import annotations
 
@@ -35,20 +34,26 @@ def von_mises_strain(exx, eyy, exy):
     """Equivalent (von Mises) strain from the in-plane strain tensor
     (`exx`, `eyy`, `exy` -- `exy` the TENSOR shear strain, i.e. half the
     engineering shear gamma_xy, matching core.dic_processing._grid_strain's
-    own convention), under the plane-strain assumption ezz = 0 (see the
-    module docstring):
+    own convention), with the out-of-plane strain from INCOMPRESSIBILITY,
+    ezz = -(exx + eyy) (see the module docstring):
 
-        eps_eq = sqrt( (2/3)*(exx^2 + eyy^2) + (4/3)*exy^2 )
+        eps_eq = sqrt( (2/3) * (exx^2 + eyy^2 + ezz^2 + 2 exy^2) )
+               = (2/sqrt(3)) * sqrt( exx^2 + eyy^2 + exx*eyy + exy^2 )
 
-    the standard eps_eq = sqrt(2/3 * eij_dev : eij_dev) reduced to plane
-    strain with engineering shear gamma_xy = 2*exy. The exact same
-    formula, applied to the strain-RATE tensor instead of the strain
-    tensor, gives the equivalent von Mises strain RATE -- see
-    `compute_kinematics`, which calls this function both ways."""
+    The tensor then has no trace, so this IS the standard
+    eps_eq = sqrt(2/3 * e_dev : e_dev), and it gives eps_eq = |eps| in
+    uniaxial tension or compression of an incompressible material
+    (exx = eps, eyy = -eps/2). The expression used before,
+    sqrt((2/3)(exx^2 + eyy^2) + (4/3) exy^2), was the norm of the TOTAL
+    tensor with ezz = 0 -- not the deviator its description announced --
+    and gave 0.913 |eps| in that uniaxial case. The exact same formula,
+    applied to the strain-RATE tensor instead of the strain tensor, gives
+    the equivalent von Mises strain RATE -- see `compute_kinematics`, which
+    calls this function both ways."""
     exx = np.asarray(exx, dtype=float)
     eyy = np.asarray(eyy, dtype=float)
     exy = np.asarray(exy, dtype=float)
-    return np.sqrt((2.0 / 3.0) * (exx ** 2 + eyy ** 2) + (4.0 / 3.0) * exy ** 2)
+    return (2.0 / np.sqrt(3.0)) * np.sqrt(exx ** 2 + eyy ** 2 + exx * eyy + exy ** 2)
 
 
 @dataclass

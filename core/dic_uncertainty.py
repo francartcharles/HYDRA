@@ -28,8 +28,12 @@ error mechanisms, which is what this module implements:
    located peak; a flat, low-contrast one gives a shallow, poorly
    located peak), so
 
-       sigma_u_floor = noise_sigma / sqrt(SSSIG_x)
-       sigma_v_floor = noise_sigma / sqrt(SSSIG_y)
+       sigma_u_floor = sqrt(2) * noise_sigma / sqrt(SSSIG_x)
+       sigma_v_floor = sqrt(2) * noise_sigma / sqrt(SSSIG_y)
+
+   (Pan et al., 2010): the reference image is as noisy as the deformed
+   one and its noise enters the matching too, hence the sqrt(2) -- the
+   floor used to be noise_sigma / sqrt(SSSIG), i.e. sqrt(2) too small.
 
    where SSSIG ("Sum of Squared Subset Intensity Gradients") is summed
    over the REFERENCE subset only (see `subset_sssig_xy`) and
@@ -166,12 +170,13 @@ def subset_sssig_xy(patch: np.ndarray) -> tuple[float, float]:
 
 
 def crlb_sigma_px(noise_sigma: float, sssig: np.ndarray) -> np.ndarray:
-    """Cramér-Rao-type sub-pixel registration floor (term 1): `noise_
-    sigma / sqrt(sssig)`, floored at `_MIN_SIGMA_PX` and NaN wherever
-    `sssig` itself is NaN (an excluded/untracked point)."""
+    """Cramér-Rao-type sub-pixel registration floor (term 1): `sqrt(2)
+    noise_sigma / sqrt(sssig)` -- noise in BOTH the reference and the
+    deformed image (Pan et al. 2010) -- floored at `_MIN_SIGMA_PX` and NaN
+    wherever `sssig` itself is NaN (an excluded/untracked point)."""
     sssig = np.asarray(sssig, dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
-        sigma = noise_sigma / np.sqrt(sssig)
+        sigma = np.sqrt(2.0) * noise_sigma / np.sqrt(sssig)
     return np.where(np.isfinite(sigma), np.maximum(sigma, _MIN_SIGMA_PX), np.nan)
 
 
@@ -255,8 +260,8 @@ def von_mises_strain_uncertainty(exx: np.ndarray, eyy: np.ndarray, exy: np.ndarr
                                   sigma_exy: np.ndarray) -> np.ndarray:
     """First-order (linearized) error propagation of `sigma_exx`/
     `sigma_eyy`/`sigma_exy` through `core.dic_kinematics.von_mises_
-    strain`'s own formula (eps_eq = sqrt((2/3)(exx^2+eyy^2) +
-    (4/3)*exy^2)), i.e. sigma_eps_eq^2 = (d eps_eq/d exx)^2*sigma_exx^2
+    strain`'s own formula (eps_eq = sqrt((4/3)(exx^2 + eyy^2 + exx*eyy +
+    exy^2)), incompressibility), i.e. sigma_eps_eq^2 = (d eps_eq/d exx)^2*sigma_exx^2
     + (d eps_eq/d eyy)^2*sigma_eyy^2 + (d eps_eq/d exy)^2*sigma_exy^2,
     assuming exx/eyy/exy's own errors are independent (a simplification
     -- in reality they share the same underlying u/v noise, see
@@ -267,10 +272,10 @@ def von_mises_strain_uncertainty(exx: np.ndarray, eyy: np.ndarray, exy: np.ndarr
     exx = np.asarray(exx, dtype=float)
     eyy = np.asarray(eyy, dtype=float)
     exy = np.asarray(exy, dtype=float)
-    eps_eq = np.sqrt((2.0 / 3.0) * (exx ** 2 + eyy ** 2) + (4.0 / 3.0) * exy ** 2)
+    eps_eq = np.sqrt((4.0 / 3.0) * (exx ** 2 + eyy ** 2 + exx * eyy + exy ** 2))
     with np.errstate(divide="ignore", invalid="ignore"):
-        d_exx = (2.0 / 3.0) * exx / eps_eq
-        d_eyy = (2.0 / 3.0) * eyy / eps_eq
+        d_exx = (2.0 / 3.0) * (2 * exx + eyy) / eps_eq
+        d_eyy = (2.0 / 3.0) * (2 * eyy + exx) / eps_eq
         d_exy = (4.0 / 3.0) * exy / eps_eq
         out = np.sqrt((d_exx * sigma_exx) ** 2 + (d_eyy * sigma_eyy) ** 2 + (d_exy * sigma_exy) ** 2)
     return np.where(eps_eq > 0, out, np.nan)

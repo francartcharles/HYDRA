@@ -60,7 +60,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import math
+
 import numpy as np
+
+from core.dynamic_crack import DynamicCrackError, crack_tip_basis
 from scipy.interpolate import RegularGridInterpolator
 
 from core.crack_tip_tracking import path_tangents, smoothed_tip_arc_length_and_positions
@@ -74,6 +78,20 @@ class K1cError(ValueError):
 # ---------------------------------------------------------------------------
 # Material constants
 # ---------------------------------------------------------------------------
+
+def frame_crack_speeds(times, arc_length_px, pixel_size_mm, young_modulus_pa, poisson_ratio,
+                       density_kg_m3, window: int = 5):
+    """(speed per frame in m/s, shear wave speed in m/s) for the dynamic
+    crack-tip field; (zeros, None) -- static field -- without a density.
+    Speeds come from core.tip_speed.local_tip_speed (NaN, i.e. at rest -> 0)."""
+    n = len(times)
+    if not density_kg_m3 or density_kg_m3 <= 0 or not pixel_size_mm:
+        return np.zeros(n), None
+    from core.tip_speed import local_tip_speed
+    speeds = np.nan_to_num(local_tip_speed(times, arc_length_px, pixel_size_mm, window), nan=0.0)
+    mu = young_modulus_pa / (2.0 * (1.0 + poisson_ratio))
+    return speeds, math.sqrt(mu / density_kg_m3)
+
 
 def kolosov_kappa(poisson_ratio: float, plane_stress: bool) -> float:
     """The Kolosov constant kappa used in the Williams/Irwin near-tip
@@ -223,7 +241,8 @@ def fit_k_single_frame(u_field: np.ndarray, v_field: np.ndarray, xs: np.ndarray,
                         tip_xy, tangent_xy, kappa: float, mu_pa: float, pixel_size_mm: float,
                         r_min_px: float, r_max_px: float, flank_exclusion_deg: float = 15.0,
                         n_radial_samples: int = 8, n_angular_samples: int = 16,
-                        include_t_stress: bool = False, include_affine: bool = False) -> KFitResult:
+                        include_t_stress: bool = False, include_affine: bool = False,
+                        crack_speed_m_s: float = 0.0, shear_wave_speed_m_s: float | None = None) -> KFitResult:
     """Fits K_I, K_II (plus a local rigid-body offset Tx, Ty) to the DIC
     displacement field `u_field`/`v_field` around `tip_xy`, by ordinary
     least squares against the linear-in-(K_I, K_II, Tx, Ty) Williams/Irwin
@@ -335,13 +354,15 @@ def fit_k_single_frame(u_field: np.ndarray, v_field: np.ndarray, xs: np.ndarray,
     u_m = (u_vals[valid] * tx + v_vals[valid] * ty) * m_per_px
     v_m = (-u_vals[valid] * ty + v_vals[valid] * tx) * m_per_px
 
-    sqrt_term = np.sqrt(r_m / (2.0 * np.pi))
-    c2 = np.cos(theta_v / 2.0)
-    s2 = np.sin(theta_v / 2.0)
-    fI_u = sqrt_term * c2 * (kappa - 1.0 + 2.0 * s2 ** 2) / (2.0 * mu_pa)
-    fII_u = sqrt_term * s2 * (kappa + 1.0 + 2.0 * c2 ** 2) / (2.0 * mu_pa)
-    fI_v = sqrt_term * s2 * (kappa + 1.0 - 2.0 * c2 ** 2) / (2.0 * mu_pa)
-    fII_v = -sqrt_term * c2 * (kappa - 1.0 - 2.0 * s2 ** 2) / (2.0 * mu_pa)
+    # Singular (K) term: static Williams/Irwin field, or the field of a crack
+    # running at `crack_speed_m_s` when that speed and the shear wave speed
+    # are given (core.dynamic_crack; the static functions used to be applied
+    # to fast cracks too).
+    try:
+        fI_u, fII_u, fI_v, fII_v = crack_tip_basis(r_m, theta_v, kappa, mu_pa, crack_speed_m_s,
+                                                   shear_wave_speed_m_s)
+    except DynamicCrackError as exc:
+        raise K1cError(str(exc)) from exc
 
     n = n_valid
     design = np.zeros((2 * n, n_params))
@@ -493,7 +514,8 @@ def compute_k_time_series(dataset, tip_result, young_modulus_pa: float, poisson_
                            flank_exclusion_deg: float = 15.0, n_radial_samples: int = 8,
                            n_angular_samples: int = 16, min_r_squared_for_default: float = 0.5,
                            tangent_window_px: float | None = None,
-                           position_window_px: float | None = None) -> K1cTimeSeries:
+                           position_window_px: float | None = None,
+                           density_kg_m3: float | None = None) -> K1cTimeSeries:
     """Fits K_I(t)/K_II(t) at every frame of `tip_result` (a
     core.crack_tip_tracking.TipTrackResult -- Stage 3's output, so "Track
     tip" must be run first) that has a detected tip position, reusing that
@@ -591,6 +613,8 @@ def compute_k_time_series(dataset, tip_result, young_modulus_pa: float, poisson_
         arc_length_for_fit = tip_result.arc_length_s
         positions_for_fit = tip_result.positions_xy
 
+    speeds, shear_speed = frame_crack_speeds(tip_result.times, tip_result.arc_length_s, pixel_size_mm,
+                                             young_modulus_pa, poisson_ratio, density_kg_m3)
     samples = []
     for i in range(len(tip_result.times)):
         if not np.isfinite(tip_result.arc_length_s[i]):
@@ -604,6 +628,7 @@ def compute_k_time_series(dataset, tip_result, young_modulus_pa: float, poisson_
         fit = fit_k_single_frame(
             frame.u, frame.v, dataset.xs, dataset.ys, tip_xy, tangent, kappa, mu, pixel_size_mm,
             r_min_px, r_max_px, flank_exclusion_deg, n_radial_samples, n_angular_samples,
+            crack_speed_m_s=speeds[i], shear_wave_speed_m_s=shear_speed,
         )
         samples.append(KFrameSample(
             frame_order_index=i, source_frame_index=source_idx, time_s=float(tip_result.times[i]),

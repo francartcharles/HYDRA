@@ -82,7 +82,9 @@ class ViscoTestResult:
     pulse1: np.ndarray
     time2: np.ndarray
     pulse2: np.ndarray
-    predicted_pulse: np.ndarray
+    predicted_pulse: np.ndarray                # on time2, at the real time
+    time_shift_s: float = 0.0                  # measured pulse 2 later than predicted by this (s)
+    strict_score: float | None = None          # score at the real time, without the shift
 
 
 def _complex_modulus_and_speed(freq, nu, model: RheologyModel, params: dict, density):
@@ -97,33 +99,18 @@ def _complex_modulus_and_speed(freq, nu, model: RheologyModel, params: dict, den
     return mu, ram, c
 
 
-def _predict_pulse(pulse1, time1, nu, model: RheologyModel, params: dict, density, radius, z1, damp,
-                    progress_cb: ProgressCB = None):
-    """Predicts what a second pulse (recorded a distance `z1` further along
-    the bar) should look like given `pulse1`, for one candidate rheological
-    model and parameter set -- the same physics as core/dispersion.py's
-    `viscoelastic_correction`, applied to a single free-decay pulse instead
-    of an incident/reflected/transmitted triple."""
-    dt = 0.0
-    while dt == 0.0:
-        dt = time1[1] - time1[0]
-    n = len(pulse1)
-
-    yi = np.fft.rfft(pulse1)
-    freq = np.fft.rfftfreq(n, d=dt)
-    amplitude = np.abs(yi)
-    phase = np.angle(yi)
-
+def _dispersion_solution(freq, nu, model: RheologyModel, params: dict, density, radius, progress_cb: ProgressCB = None):
+    """Per-frequency wavenumber k(f) (rad/m, real part), attenuation a(f)
+    (1/m) and the static speed c0 of the viscoelastic bar: the
+    Pochhammer-Chree root of every bin, each one started from the previous
+    bin's root (fallback: the approximate extensional-wave equation)."""
     mu, ram, c = _complex_modulus_and_speed(freq, nu, model, params, density)
-
     beta = (1 - 2 * nu) / (1 - nu)
     cp_sol = [c[0]]
-    b_sol = [0]
-    k_sol = [0, (2 * cmath.pi * freq[1]) / c[1]]
-    atn = [0]
-
-    lfreq = len(freq)
-    total = lfreq - 1
+    k_sol = [0.0, (2 * cmath.pi * freq[1]) / c[1]]
+    k_out = [0.0]
+    atn = [0.0]
+    total = len(freq) - 1
     for v in range(total):
         omega = 2 * cmath.pi * freq[v + 1]
         try:
@@ -131,7 +118,6 @@ def _predict_pulse(pulse1, time1, nu, model: RheologyModel, params: dict, densit
                 lambda b: pochhammer_chree_residual(b, omega, density, ram[v + 1], mu[v + 1], radius),
                 k_sol[-1],
             )
-            b_sol.append(dsol)
             k_sol.append(float(dsol.real))
             cp_sol.append(2 * math.pi * freq[v + 1] / k_sol[-1])
             atn.append(float(abs(dsol.imag)))
@@ -143,69 +129,93 @@ def _predict_pulse(pulse1, time1, nu, model: RheologyModel, params: dict, densit
             cp_sol.append(float(dsol.real))
             k_sol.append(2 * math.pi * freq[v + 1] / cp_sol[-1])
             atn.append(atn[-1])
-            b_sol.append(k_sol[-1] - atn[-1] * 1j)
+        k_out.append(k_sol[-1])
         if progress_cb:
             progress_cb(v + 1, total)
-
-    # c[0] (the DC/zero-frequency reference speed) is always numerically
-    # real for every core.rheology_models built-in model -- each one's own
-    # complex_modulus is real at zero frequency by construction (see e.g.
-    # _burgers_modulus's own docstring on why) -- but stays *typed* as a
-    # Python complex (cmath.sqrt always returns one). `.real` here makes
-    # that already-true fact explicit, keeping new_phase a plain real
-    # float feeding cmath.rect's strictly-real phase argument below,
-    # instead of a complex-typed-but-numerically-real value that numpy
-    # would otherwise silently (if noisily) narrow for us.
-    c0_real = c[0].real
-    new_phase = [phase[a] - (2 * cmath.pi * freq[a] * z1 / c0_real) * ((c0_real / abs(cp_sol[a]) - 1)) for a in range(len(phase))]
-    new_pulse_fft = [
-        cmath.exp(-(damp / c[0]) * z1) * amplitude[w] * cmath.exp(-atn[w] * z1) * cmath.rect(1, new_phase[w])
-        for w in range(len(new_phase))
-    ]
-    # `n=n` is required, not optional: numpy's rfft/irfft pair cannot tell
-    # from the spectrum alone whether the original real signal had an even
-    # or odd number of samples (a length-m spectrum is the rfft of either a
-    # 2*(m-1)-sample or a (2*m-1)-sample signal), so it defaults to
-    # assuming even length. `pulse1` (and therefore `n`, `freq`, `amplitude`
-    # and `phase` above) can just as easily be odd-length, since it comes
-    # from a user-dragged time window, not a padded/fixed-size buffer. Left
-    # to the default, an odd-length window silently produces a pulse that
-    # is both one sample short AND numerically wrong throughout (not just
-    # truncated -- verified: up to ~2 in a signal of order 1 for a 139-
-    # sample window, not a rounding-sized error), because irfft's implicit
-    # even-length assumption reconstructs the wrong signal, not merely a
-    # truncated correct one. That one-sample shortfall is what surfaced as
-    # a plot crash ("x and y must have same first dimension") for whichever
-    # model happened to run on an odd-length pulse window -- passing `n=n`
-    # (the length `np.fft.rfft(pulse1)` above was actually given) fixes the
-    # numerical result, and the length match is then just a consequence.
-    new_pulse = np.fft.irfft(new_pulse_fft, n=n).real
-    return new_pulse
+    return np.asarray(k_out, dtype=float), np.asarray(atn, dtype=float), float(c[0].real)
 
 
-def _align_pulses(new_pulse: np.ndarray, pulse2: np.ndarray, time1: np.ndarray, time2: np.ndarray):
-    """Overlaps the predicted pulse with the measured second pulse over the
-    region both cover -- the original windowing rule (`time2 >= 0` /
-    `time1 < max(time2)`), unchanged. Every scoring metric below is built
-    on top of this shared alignment, so choosing a different metric never
-    has to touch (or risk breaking) the windowing logic."""
-    if len(new_pulse) < len(pulse2):
-        new_pulse = np.concatenate((new_pulse, [new_pulse[-1]]))
+def _predict_pulse(pulse1, time1, nu, model: RheologyModel, params: dict, density, radius, z1, damp,
+                    progress_cb: ProgressCB = None, time2=None):
+    """Predicted second pulse, recorded a distance `z1` further along the
+    bar, from `pulse1` (signed strain) for one candidate rheological model
+    and parameter set, ON THE TIMES `time2` (same clock and same origin as
+    `time1`; `time1` itself when not given).
 
-    w1 = 0
-    w2 = len(time1) - 1
-    for h in range(len(pulse2)):
-        if h < len(time2) and time2[h] < 0:
-            w1 = h
-        if h < len(time1) and time1[h] < max(time2):
-            w2 = h
+    The full propagation is applied to the spectrum: exp(-i k(f) z1)
+    exp(-a(f) z1) exp(-damp z1 / c0), on a zero-padded FFT long enough to
+    hold the delayed pulse without wrap-around. The previous version took
+    off the delay z1/c0 of the candidate's own static speed and compared
+    the result with a pulse-2 window re-aligned on pulse 1 by shape: the
+    absolute time of flight, which carries the bar's modulus, was lost on
+    both sides, and the pulses were rectified (np.abs) before a linear
+    propagation, which distorts any part that crosses zero."""
+    time2 = np.asarray(time1 if time2 is None else time2, dtype=float)
+    grid, full = predict_pulse_full(pulse1, time1, nu, model, params, density, radius, z1, damp,
+                                    float(np.max(time2)), progress_cb)
+    return np.interp(time2, grid, full)
 
-    pulse2_c = pulse2[w1:len(pulse2)]
-    new_pulse_c = new_pulse[0:w2]
-    while len(new_pulse_c) < len(pulse2_c):
-        new_pulse_c = np.concatenate((new_pulse_c, [new_pulse_c[-1]]))
-    new_pulse_c = new_pulse_c[: len(pulse2_c)]
-    return new_pulse_c, pulse2_c
+
+def predict_pulse_full(pulse1, time1, nu, model: RheologyModel, params: dict, density, radius, z1, damp,
+                       t_end: float, progress_cb: ProgressCB = None):
+    """(times, predicted pulse 2) on the whole zero-padded FFT grid, which
+    starts at time1[0] and covers at least up to `t_end` (see _predict_pulse)."""
+    time1 = np.asarray(time1, dtype=float)
+    pulse1 = np.asarray(pulse1, dtype=float)
+    dt = float(np.median(np.diff(time1)))
+    n1 = len(pulse1)
+    t0 = float(time1[0])
+    n_cover = int(math.ceil((float(t_end) - t0) / dt)) + 2
+    n_fft = 1 << int(math.ceil(math.log2(max(n_cover + n1, 2 * n1, 8))))
+    spectrum = np.fft.rfft(pulse1, n=n_fft)
+    freq = np.fft.rfftfreq(n_fft, d=dt)
+    k, atn, c0 = _dispersion_solution(freq, nu, model, params, density, radius, progress_cb)
+    propagated = spectrum * np.exp(-1j * k * z1) * np.exp(-atn * z1) * math.exp(-(damp / c0) * z1)
+    full = np.fft.irfft(propagated, n=n_fft)
+    grid = t0 + np.arange(n_fft) * dt
+    return grid, full
+
+
+def shift_scale(pulse1, time1) -> float:
+    """A quarter of the period of pulse 1's dominant frequency (s): the
+    scale of time shifts the calibration treats as 'small'."""
+    p = np.asarray(pulse1, dtype=float)
+    dt = float(np.median(np.diff(np.asarray(time1, dtype=float))))
+    n = max(len(p), 8)
+    spec = np.abs(np.fft.rfft(p - p.mean(), n=8 * n))
+    f = np.fft.rfftfreq(8 * n, dt)
+    k = int(np.argmax(spec[1:])) + 1
+    return 0.25 / f[k] if f[k] > 0 else 10 * dt
+
+
+def aligned_fit(grid, full, pulse2, time2, metric: str, max_shift: float):
+    """Best time shift between a predicted pulse (on `grid`) and the
+    measured pulse 2: returns (score after the shift, shift in s, score at
+    the real time). shift > 0: the measured pulse arrives later than
+    predicted. Searched over +/- `max_shift` (step dt/4, parabolic refinement).
+
+    The calibration uses the shift as a measurement of its own (time of
+    flight, with its uncertainty) next to the shape/amplitude score: that
+    keeps the time of flight in the fit without the needle-shaped objective
+    a strict comparison at the real time gives."""
+    from scipy.interpolate import CubicSpline
+    from scipy.optimize import minimize_scalar
+    time2 = np.asarray(time2, dtype=float)
+    meas = np.asarray(pulse2, dtype=float)
+    dt = float(np.median(np.diff(time2)))
+    spline = CubicSpline(grid, full)
+    strict = SCORE_FUNCS[metric](spline(time2), meas)
+    shifts = np.arange(-max_shift, max_shift + dt / 8, dt / 4)
+    if len(shifts) < 3:
+        return strict, 0.0, strict
+    scores = np.array([SCORE_FUNCS[metric](spline(time2 - d), meas) for d in shifts])
+    j = int(np.argmax(scores))
+    lo, hi = shifts[max(j - 1, 0)], shifts[min(j + 1, len(shifts) - 1)]
+    res = minimize_scalar(lambda d: -SCORE_FUNCS[metric](spline(time2 - d), meas), bounds=(lo, hi),
+                          method="bounded", options={"xatol": 1e-6 * dt})
+    if -res.fun >= scores[j]:
+        return float(-res.fun), float(res.x), strict
+    return float(scores[j]), float(shifts[j]), strict
 
 
 def _pearson_score(pred: np.ndarray, meas: np.ndarray) -> float:
@@ -245,17 +255,44 @@ DEFAULT_METRIC = "r2"
 
 def _score(new_pulse: np.ndarray, pulse2: np.ndarray, time1: np.ndarray, time2: np.ndarray,
            metric: str = DEFAULT_METRIC) -> float:
-    pred_c, meas_c = _align_pulses(new_pulse, pulse2, time1, time2)
-    return SCORE_FUNCS[metric](pred_c, meas_c)
+    """`new_pulse` is the prediction ON `time2` (see _predict_pulse): it is
+    compared sample by sample with the measured `pulse2`."""
+    n = min(len(new_pulse), len(pulse2))
+    return SCORE_FUNCS[metric](np.asarray(new_pulse[:n], dtype=float), np.asarray(pulse2[:n], dtype=float))
+
+
+def residual_fraction(score: float, metric: str) -> float:
+    """SS_res / SS_tot of the prediction implied by a score: 1 - R² for
+    "r2", 1 - r² (least-squares residual after the best affine scaling, the
+    only thing Pearson r measures) for "correlation"."""
+    return 1.0 - score if metric == "r2" else 1.0 - score ** 2
+
+
+def effective_sample_count(residual: np.ndarray) -> float:
+    """Number of independent residuals: n / (1 + 2 sum rho_k), rho_k the
+    residual autocorrelation, summed over lags while it stays positive
+    (the samples of a band-limited pulse are strongly correlated)."""
+    r = np.asarray(residual, dtype=float)
+    r = r - r.mean()
+    n = len(r)
+    if n < 4 or not np.any(r):
+        return float(max(n, 2))
+    acf = np.correlate(r, r, mode="full")[n - 1:] / np.dot(r, r)
+    tau = 1.0
+    for rho in acf[1:]:
+        if rho <= 0:
+            break
+        tau += 2 * rho
+    return float(min(max(n / tau, 2.0), n))
 
 
 def predict_pulse(pulse1, time1, nu, model: RheologyModel, params: dict, density, radius, z1, damp,
-                   progress_cb: ProgressCB = None):
+                   progress_cb: ProgressCB = None, time2=None):
     """Public wrapper around `_predict_pulse`, so other calibration
     strategies (e.g. core/bayes_visco_calibration.py) reuse the exact same
     Pochhammer-Chree forward model instead of re-implementing or importing
     a private name."""
-    return _predict_pulse(pulse1, time1, nu, model, params, density, radius, z1, damp, progress_cb)
+    return _predict_pulse(pulse1, time1, nu, model, params, density, radius, z1, damp, progress_cb, time2)
 
 
 def pulse_correlation(new_pulse: np.ndarray, pulse2: np.ndarray, time1: np.ndarray, time2: np.ndarray,
@@ -274,9 +311,13 @@ def test_parameters(
     progress_cb: ProgressCB = None,
 ) -> ViscoTestResult:
     """Evaluate one fixed (nu, model, params) directly."""
-    predicted = _predict_pulse(pulse1, time1, nu, model, params, density, radius, z1, damp, progress_cb)
-    score = _score(predicted, pulse2, time1, time2, metric)
+    t2 = np.asarray(time2, dtype=float)
+    max_shift = max(4.0 * shift_scale(pulse1, time1), 0.5 * float(t2[-1] - t2[0]))
+    grid, full = predict_pulse_full(pulse1, time1, nu, model, params, density, radius, z1, damp,
+                                    float(np.max(t2)) + max_shift, progress_cb)
+    score, shift, strict = aligned_fit(grid, full, pulse2, t2, metric, max_shift)
     return ViscoTestResult(
         score=score, metric=metric,
-        time1=time1, pulse1=pulse1, time2=time2, pulse2=pulse2, predicted_pulse=predicted,
+        time1=time1, pulse1=pulse1, time2=time2, pulse2=pulse2, predicted_pulse=np.interp(t2, grid, full),
+        time_shift_s=shift, strict_score=strict,
     )

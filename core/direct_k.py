@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from core.crack_k1c import (
+    frame_crack_speeds,
     K1cError, fit_k_single_frame, kolosov_kappa, shear_modulus,
 )
 from core.crack_tip_tracking import path_tangents
@@ -227,6 +228,7 @@ class DirectKFit:
     K_I_inner_half_pa_sqrt_m: float | None = None
     K_I_outer_half_pa_sqrt_m: float | None = None
     error: str | None = None
+    crack_speed_m_s: float | None = None    # speed used for the dynamic crack-tip field (None: static)
     # attributes the X-FEM status/CSV code reads -- fixed, meaningless here
     converged: bool = True
     stalled: bool = False
@@ -297,7 +299,7 @@ def compute_direct_k_series(dataset, tip_result, young_modulus_pa: float, poisso
                             tangent_window_px: float | None = None, min_r_squared_for_default: float = 0.5,
                             smoothing: str = "raw tip positions", progress=None,
                             tip_offset_px: float = 0.0, max_frames: int | None = None,
-                            trim_after_arrest: bool = True) -> DirectKSeries:
+                            trim_after_arrest: bool = True, density_kg_m3: float | None = None) -> DirectKSeries:
     """K_I(t)/K_II(t) at every frame of `tip_result` that has a tip position,
     from that frame's measured displacement field (`dataset.frames[...].u/.v`).
     `tip_result` is a core.crack_tip_tracking.TipTrackResult -- pass one built
@@ -314,7 +316,13 @@ def compute_direct_k_series(dataset, tip_result, young_modulus_pa: float, poisso
     frames after the crack has stopped (see `growth_end_index`): the tip no
     longer moves, the field relaxes and K there is not a propagation value.
     `max_frames` evaluates only that many evenly
-    spaced tip frames (used by the sensitivity scan)."""
+    spaced tip frames (used by the sensitivity scan).
+
+    `density_kg_m3` > 0: the ring fits use the near-tip field of a crack
+    running at the local tip speed (core.dynamic_crack; speed from
+    core.tip_speed.local_tip_speed) instead of the static Williams field.
+    The interaction integral stays static (its auxiliary field is the
+    static one)."""
     if method not in dict(DIRECT_METHODS):
         raise DirectKError(f"Unknown K method '{method}'.")
     if not pixel_size_mm or pixel_size_mm <= 0:
@@ -350,6 +358,8 @@ def compute_direct_k_series(dataset, tip_result, young_modulus_pa: float, poisso
     n_r = n_radial_samples or (12 if method == "interaction" else 8)
     n_t = n_angular_samples or (24 if method == "interaction" else 16)
 
+    speeds, shear_speed = frame_crack_speeds(tip_result.times, arc * tangent_sign, pixel_size_mm,
+                                             young_modulus_pa, poisson_ratio, density_kg_m3)
     samples = []
     n_total = len(tip_result.times)
     last_frame = growth_end_index(arc * tangent_sign) if trim_after_arrest else n_total - 1
@@ -393,8 +403,10 @@ def compute_direct_k_series(dataset, tip_result, young_modulus_pa: float, poisso
                 res = fit_k_single_frame(
                     frame.u, frame.v, dataset.xs, dataset.ys, tip_xy, tangent, kappa, mu, pixel_size_mm,
                     r_min_px, r_max_px, flank_exclusion_deg, n_r, n_t, include_t_stress=(method == "ring_t"),
-                    include_affine=(method == "ring_affine"))
+                    include_affine=(method == "ring_affine"), crack_speed_m_s=float(speeds[i]),
+                    shear_wave_speed_m_s=shear_speed)
                 fit = DirectKFit(
+                    crack_speed_m_s=(float(speeds[i]) if shear_speed else None),
                     K_I_pa_sqrt_m=res.K_I_pa_sqrt_m, K_II_pa_sqrt_m=res.K_II_pa_sqrt_m,
                     K_I_stderr_pa_sqrt_m=res.K_I_stderr_pa_sqrt_m,
                     K_II_stderr_pa_sqrt_m=res.K_II_stderr_pa_sqrt_m,

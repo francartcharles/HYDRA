@@ -109,14 +109,41 @@ def fit_nonlinear_calibration(
     `nonlinear_cell_radial_stress_precomputed`/`per_draw_confinement_
     quantities`) doesn't re-fit them on every single call -- `np.polyfit`
     is by far the most expensive part of this model."""
+    if not cell_diameter:
+        raise ValueError("Nonlinear cell model: the cell diameter Dcell is 0 (Special Tests page).")
     r_cell = cell_diameter / 2
-    ortho_def_ini = np.asarray(ortho_disp_ini) / r_cell
-    ortho_def_esp = np.asarray(ortho_disp_esp) / r_cell
-    radial_ini_mpa = np.abs(np.asarray(radial_ini)) / 1e6
-    radial_esp_mpa = np.abs(np.asarray(radial_esp)) / 1e6
-    ff1 = np.polyfit(ortho_def_ini, radial_ini_mpa, 6)
-    ff2 = np.polyfit(ortho_def_esp, radial_esp_mpa, 6)
-    return ff1, ff2
+    ortho_def_ini = np.asarray(ortho_disp_ini, dtype=float) / r_cell
+    ortho_def_esp = np.asarray(ortho_disp_esp, dtype=float) / r_cell
+    radial_ini_mpa = np.abs(np.asarray(radial_ini, dtype=float)) / 1e6
+    radial_esp_mpa = np.abs(np.asarray(radial_esp, dtype=float)) / 1e6
+    return (_fit_polynomial_through_origin(ortho_def_ini, radial_ini_mpa),
+            _fit_polynomial_through_origin(ortho_def_esp, radial_esp_mpa))
+
+
+def _fit_polynomial_through_origin(x, y, degree: int = 6) -> np.ndarray:
+    """Least-squares fit of y = c1 x^6 + ... + c6 x, WITHOUT a constant term,
+    returned as np.polyfit-style coefficients (highest power first, the
+    constant c7 = 0) so that `_eval_poly_no_constant` evaluates it.
+
+    The model is evaluated without its constant term (the curve passes
+    through the origin: no hoop strain, no radial stress). It used to be
+    FITTED with one (np.polyfit, degree 6) that was then dropped, so the
+    evaluated curve was the fitted one shifted by that constant. The fit is
+    done in the normalized variable x / max|x|: the powers of strains of the
+    order of 1e-3 (down to 1e-18) made the plain fit badly conditioned."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    n = min(len(x), len(y))
+    x, y = x[:n], y[:n]
+    if n < degree:
+        raise ValueError(f"Nonlinear cell model: a calibration curve needs at least {degree} points (got {n}).")
+    scale = float(np.max(np.abs(x)))
+    if not scale > 0:
+        raise ValueError("Nonlinear cell model: a calibration curve has no non-zero orthoradial displacement.")
+    powers = np.arange(degree, 0, -1)
+    design = np.column_stack([(x / scale) ** k for k in powers])
+    coefficients, *_ = np.linalg.lstsq(design, y, rcond=None)
+    return np.concatenate((coefficients / scale ** powers, [0.0]))
 
 
 def nonlinear_cell_radial_stress_precomputed(
@@ -128,6 +155,9 @@ def nonlinear_cell_radial_stress_precomputed(
     already-fitted calibration polynomials (`fit_nonlinear_calibration`)
     instead of re-fitting them from the raw calibration curves every
     call."""
+    if not ref_strain:
+        # (l_ini - l_esp) = ref_strain * l_ini divides both terms below
+        raise ValueError("Nonlinear cell model: the reference strain is 0 (Special Tests page).")
     l_ini = specimen_initial_length
     l_esp = (1 - ref_strain) * l_ini
 
@@ -284,28 +314,98 @@ def nonlinear_confinement_envelope(
     )
 
 
-def radial_strain(axial_strain, cell_strain, alpha00: float, alpha0_l2: float, n_iter: int = 50) -> np.ndarray:
-    """Radial (orthoradial) strain from the confinement cell's own strain
-    signal, via an implicit relation (solved here by fixed-point
-    iteration, since radial_strain appears on both sides):
+def radial_strain(axial_strain, cell_strain, alpha00: float, alpha0_l2: float, n_iter: int = 50,
+                  alpha00_ref: float | None = None, alpha0_l2_ref: float | None = None,
+                  ref_strain: float | None = None) -> np.ndarray:
+    """Average radial strain of the specimen from the confinement cell's own
+    hoop-strain signal (Forquin, Arias, Zaera, Int. J. Solids Struct. 44
+    (2007) 4291-4317, eq. (3)):
 
         eps_rad = (2/3) * (1 - eps_axial*(1 + eps_axial/2)) * alpha00 * eps_cell
-                  + ((1 + eps_rad)**2 / 3) * alpha0_l2 * eps_cell
+                  + ((1 + eps_axial)**2 / 3) * alpha0_l2 * eps_cell
+
+    with `eps_axial` the NOMINAL axial strain, negative in compression. It
+    is the average, over the current specimen height h0*(1 + eps_axial), of
+    a parabolic ("barrel") profile of the cell's inner radial displacement:
+    the two weights, 1 - (1 + eps_axial)**2/3 and (1 + eps_axial)**2/3, add
+    up to 1.
+
+    The second term used to be written with (1 + eps_rad)**2 -- the radial
+    strain itself -- and solved by fixed-point iteration; the publication
+    has the axial strain there, and the relation is explicit. `n_iter` is
+    kept in the signature for existing callers and is no longer used.
 
     `alpha00`/`alpha0_l2` are calibration constants from a numerical
     simulation of the confinement cell (entered on the Special Tests page).
+    The publication takes them constant. Optionally, each one can be given
+    a second value at the reference strain (`alpha00_ref`, `alpha0_l2_ref`,
+    `ref_strain` > 0, compression positive like the linear cell model's
+    C1/C2): it is then interpolated linearly with the axial strain, as C1
+    and C2 are,
+        alpha(eps) = alpha + (alpha_ref - alpha) * |eps_axial| / ref_strain
+    (extrapolated, not clamped, beyond ref_strain). None (field left blank)
+    keeps that coefficient constant.
     """
-    axial_strain = np.asarray(axial_strain)
-    cell_strain = np.asarray(cell_strain)
+    axial_strain = np.asarray(axial_strain, dtype=float)
+    cell_strain = np.asarray(cell_strain, dtype=float)
     n = min(len(axial_strain), len(cell_strain))
     eps_axial = axial_strain[:n]
     eps_cell = cell_strain[:n]
-    a_term = (2 / 3) * (1 - eps_axial * (1 + eps_axial / 2)) * alpha00 * eps_cell
-    b_term = alpha0_l2 * eps_cell / 3
-    eps_rad = np.zeros(n)
-    for _ in range(n_iter):
-        eps_rad = a_term + b_term * (1 + eps_rad) ** 2
-    return eps_rad
+    a_mid = _alpha_at_strain(alpha00, alpha00_ref, eps_axial, ref_strain)
+    a_end = _alpha_at_strain(alpha0_l2, alpha0_l2_ref, eps_axial, ref_strain)
+    end_weight = (1 + eps_axial) ** 2 / 3
+    return (1 - end_weight) * a_mid * eps_cell + end_weight * a_end * eps_cell
+
+
+def _alpha_at_strain(value_at_zero: float, value_at_ref, eps_axial_signed, ref_strain):
+    """Radial-strain coefficient at each axial strain (see radial_strain):
+    constant when `value_at_ref` is None, else linear in the compressive
+    axial strain between its value at 0 and at `ref_strain`."""
+    eps_axial_signed = np.asarray(eps_axial_signed, dtype=float)
+    if value_at_ref is None:
+        return value_at_zero + np.zeros_like(eps_axial_signed)
+    if not ref_strain:
+        raise ValueError("A radial-strain coefficient at the reference strain is set, but the reference strain is 0 "
+                         "(Special Tests page).")
+    compressive = -eps_axial_signed                       # the formulas here take compression negative
+    return value_at_zero + (float(value_at_ref) - value_at_zero) * compressive / abs(float(ref_strain))
+
+
+def radial_strain_from_settings(axial_strain_signed, cell_strain, conf) -> np.ndarray:
+    """`radial_strain` with every coefficient taken from the Special Tests
+    page's settings (`conf`, a ConfinementSettings)."""
+    return radial_strain(axial_strain_signed, cell_strain, conf.alpha00, conf.alpha0_l2,
+                         alpha00_ref=getattr(conf, "alpha00_ref", None),
+                         alpha0_l2_ref=getattr(conf, "alpha0_l2_ref", None),
+                         ref_strain=getattr(conf, "ref_strain", None))
+
+
+def axial_stress_on_current_section(nominal_axial_stress, radial_strain_value) -> np.ndarray:
+    """Axial stress on the specimen's CURRENT cross-section,
+    F / (A0 * (1 + eps_rad)**2), from the nominal stress F/A0 and the
+    average radial strain (positive when the specimen widens). In the
+    confinement cell the specimen's section follows the cell's bore, so this
+    -- not F/A0 -- is the axial stress the hydrostatic pressure and the
+    deviator are built from (Forquin et al. 2007, eq. (4): the axial stress
+    is a function of the axial force AND the radial strain)."""
+    n = min(len(nominal_axial_stress), len(radial_strain_value))
+    nominal = np.asarray(nominal_axial_stress[:n], dtype=float)
+    eps_rad = np.asarray(radial_strain_value[:n], dtype=float)
+    return nominal / (1 + eps_rad) ** 2
+
+
+def confinement_input_keys(result) -> tuple:
+    """(strain_key, stress_key) of the curves a result dict (or a per-draw
+    dict) feeds to the confinement analysis: the nominal strain, and the
+    nominal stress F/A0 WITHOUT the friction correction when it is available
+    ("nominal_stress_raw", stored only when a friction coefficient was used)
+    -- the mu/(3 L/D) friction correction describes a specimen free to
+    barrel between the bars, not one held in a confinement cell."""
+    strain_key = "nominal_strain" if "nominal_strain" in result else "strain"
+    for stress_key in ("nominal_stress_raw", "nominal_stress", "stress"):
+        if stress_key in result:
+            return strain_key, stress_key
+    return strain_key, None
 
 
 def volumetric_strain(axial_strain, radial_strain_value) -> np.ndarray:
@@ -373,10 +473,14 @@ def per_draw_confinement_quantities(
     already-aggregated mean curves afterward in Results & Export.
 
     `axial_strain`/`axial_stress` should be whichever this app's own
-    Results & Export page prefers for a given result (nominal/engineering
-    if available, else true) -- matching `_refresh_confinement`'s own
-    choice, so the same quantities feed both the plotted mean curve and
-    this per-draw uncertainty.
+    Results & Export page prefers for a given result (see
+    `confinement_input_keys`: the nominal strain, and the nominal stress
+    F/A0 without the friction correction) -- matching `_refresh_
+    confinement`'s own choice, so the same quantities feed both the plotted
+    mean curve and this per-draw uncertainty. The returned
+    "confinement_axial_stress" is that stress brought to the specimen's
+    current section, F / (A0 (1 + eps_rad)^2); pressure and deviator are
+    computed from it.
 
     For the nonlinear cell model, pass `poly_ini`/`poly_esp` (from
     `fit_nonlinear_calibration`, computed ONCE outside the Monte-Carlo
@@ -409,20 +513,24 @@ def per_draw_confinement_quantities(
 
     n = min(len(axial_strain), len(axial_stress), len(radial))
     strain_n = np.asarray(axial_strain[:n])
-    axial_n = np.asarray(axial_stress[:n])
     radial_n = np.asarray(radial[:n])
-    inv = stress_invariants(axial_n, radial_n)
 
     # Same sign-convention flip as _refresh_confinement: this app keeps
     # compression positive everywhere, but the strain formulas below
     # expect axial strain negative in compression.
     axial_strain_signed = -strain_n
     cell_n = np.asarray(cell_deflection[:n])
-    eps_rad = radial_strain(axial_strain_signed, cell_n, conf.alpha00, conf.alpha0_l2)
+    eps_rad = radial_strain_from_settings(axial_strain_signed, cell_n, conf)
     eps_v = volumetric_strain(axial_strain_signed, eps_rad)
     eps_eq = equivalent_strain(axial_strain_signed, eps_rad)
 
+    # Axial stress on the current section (see axial_stress_on_current_section);
+    # the pressure and the deviator are built from it.
+    axial_n = axial_stress_on_current_section(axial_stress[:n], eps_rad)
+    inv = stress_invariants(axial_n, radial_n)
+
     out = {
+        "confinement_axial_stress": axial_n,
         "confinement_radial_stress": radial_n,
         "confinement_pressure": inv.pressure,
         "confinement_deviator": inv.deviator,
@@ -508,12 +616,13 @@ def triaxial_synthetic_draws(
             radial_d = linear_cell_radial_stress(strain, defl_d, modulus_d, conf.C1, conf.C2, conf.ref_strain)
 
         m = min(n, len(radial_d))
-        inv = stress_invariants(axial_d[:m], radial_d[:m])
-        eps_rad = radial_strain(axial_strain_signed[:m], defl_d[:m], conf.alpha00, conf.alpha0_l2)
+        eps_rad = radial_strain_from_settings(axial_strain_signed[:m], defl_d[:m], conf)
         eps_v = volumetric_strain(axial_strain_signed[:m], eps_rad)
         eps_eq = equivalent_strain(axial_strain_signed[:m], eps_rad)
+        axial_cur = axial_stress_on_current_section(axial_d[:m], eps_rad)   # F / (A0 (1 + eps_rad)^2)
+        inv = stress_invariants(axial_cur, radial_d[:m])
 
-        out["axial_stress"].append(axial_d[:m])
+        out["axial_stress"].append(axial_cur)
         out["radial_stress"].append(radial_d[:m])
         out["pressure"].append(inv.pressure)
         out["deviator"].append(inv.deviator)
@@ -528,6 +637,7 @@ def triaxial_synthetic_draws(
 
         if has_laser:
             laser_d = laser_axial[:m] + rng.normal(0, laser_std[:m]) if np.any(laser_std) else laser_axial[:m]
+            laser_d = axial_stress_on_current_section(laser_d, eps_rad)       # same current section as the gage-based stress
             inv_las = stress_invariants(laser_d, radial_d[:m])
             out["axial_stress_laser"].append(laser_d)
             out["pressure_laser"].append(inv_las.pressure)

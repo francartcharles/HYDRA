@@ -148,9 +148,38 @@ def _estimate_dt(time: np.ndarray) -> float:
     return float(np.median(dt)) if len(dt) else 1.0
 
 
+POLARITIES = ("auto", "high", "low")
+
+
+def is_active_high(signal: np.ndarray, polarity: str = "auto", idle: str = "ends") -> bool:
+    """Whether the active state (exposure, trigger) of a logic-like signal
+    is its HIGH level. "auto": the idle level is the one the record starts
+    and ends with (the camera is not exposing before the sequence, nor
+    after it); if both ends disagree, the level occupied most of the time
+    is taken as idle. (Active-high used to be assumed: an active-low
+    exposure signal had its pulses detected on the gaps between them.)"""
+    if polarity == "high":
+        return True
+    if polarity == "low":
+        return False
+    signal = np.asarray(signal, dtype=float)
+    lo, hi = float(np.min(signal)), float(np.max(signal))
+    if hi <= lo:
+        return True
+    mid = 0.5 * (lo + hi)
+    k = max(3, len(signal) // 100)
+    start_high = float(np.median(signal[:k])) > mid
+    if idle == "start":                             # a trigger step: idle before it
+        return not start_high
+    end_high = float(np.median(signal[-k:])) > mid
+    if start_high == end_high:
+        return not start_high                       # idle high -> active low
+    return float(np.mean(signal > mid)) < 0.5       # the minority level is the active one
+
+
 def detect_pulse_train(time: np.ndarray, signal: np.ndarray, expected_period_s: float | None = None,
-                        height: float | None = None, prominence: float | None = None
-                        ) -> tuple[np.ndarray, np.ndarray]:
+                        height: float | None = None, prominence: float | None = None,
+                        polarity: str = "auto") -> tuple[np.ndarray, np.ndarray]:
     """Peak-detects a periodic pulse train (a camera's exposure/frame-sync
     output: one peak per frame). Returns `(peak_sample_indices, peak_times)`.
 
@@ -161,6 +190,9 @@ def detect_pulse_train(time: np.ndarray, signal: np.ndarray, expected_period_s: 
     may over-detect."""
     time = np.asarray(time, dtype=float)
     signal = np.asarray(signal, dtype=float)
+    if not is_active_high(signal, polarity):
+        signal = -signal
+        height = None if height is None else -height
     dt = _estimate_dt(time)
 
     distance_s = expected_period_s * 0.5 if expected_period_s else dt * 2
@@ -175,7 +207,7 @@ def detect_pulse_train(time: np.ndarray, signal: np.ndarray, expected_period_s: 
 
 
 def estimate_frame_times(peak_times: np.ndarray, n_frames: int,
-                          expected_period_s: float | None = None) -> np.ndarray:
+                          expected_period_s: float | None = None, frame_offset: int = 0) -> np.ndarray:
     """Best-estimate absolute time for every frame 0..n_frames-1 of the
     loaded video/sequence: the detected exposure-pulse time where one was
     found for that frame, else extrapolated at a constant period from the
@@ -191,6 +223,13 @@ def estimate_frame_times(peak_times: np.ndarray, n_frames: int,
     determined at all (no pulses detected and no period to extrapolate
     from) are NaN.
     """
+    # frame i <-> pulse i + frame_offset (pulses recorded before the first saved frame)
+    peak_times = np.asarray(peak_times, dtype=float)
+    if frame_offset > 0:
+        peak_times = peak_times[frame_offset:]
+    elif frame_offset < 0:
+        times = estimate_frame_times(peak_times, n_frames + (-frame_offset), expected_period_s, 0)
+        return times[-frame_offset:] if len(peak_times) else np.full(n_frames, np.nan)
     times = np.full(n_frames, np.nan)
     n_known = min(len(peak_times), n_frames)
     if n_known > 0:
@@ -207,6 +246,17 @@ def estimate_frame_times(peak_times: np.ndarray, n_frames: int,
     return times
 
 
+def detect_trigger_edge(time: np.ndarray, signal: np.ndarray, polarity: str = "auto",
+                        threshold: float | None = None) -> int | None:
+    """First sample where `signal` leaves its idle level for its active
+    level (`polarity`, see is_active_high): a rising edge for an
+    active-high trigger, a falling edge for an active-low one."""
+    signal = np.asarray(signal, dtype=float)
+    if is_active_high(signal, polarity, idle="start"):
+        return detect_rising_edge(time, signal, threshold)
+    return detect_rising_edge(time, -signal, None if threshold is None else -threshold)
+
+
 def detect_rising_edge(time: np.ndarray, signal: np.ndarray, threshold: float | None = None) -> int | None:
     """First sample index where `signal` crosses from at-or-below to above
     `threshold` (default: midpoint between its min and max) -- for a
@@ -216,9 +266,12 @@ def detect_rising_edge(time: np.ndarray, signal: np.ndarray, threshold: float | 
     if threshold is None:
         threshold = (float(np.min(signal)) + float(np.max(signal))) / 2.0
     above = signal > threshold
-    if not np.any(above):
+    # a real crossing (below, then above); a signal already above at its
+    # first sample used to return index 0
+    rising = np.flatnonzero(above[1:] & ~above[:-1])
+    if len(rising) == 0:
         return None
-    return int(np.argmax(above))
+    return int(rising[0] + 1)
 
 
 def _nearest_index(sorted_values: np.ndarray, target: float, match: str) -> int | None:
@@ -252,21 +305,25 @@ class TriggerResult:
 
 def locate_trigger_by_signal(time: np.ndarray, exposure: np.ndarray, trigger: np.ndarray, *,
                               expected_period_s: float | None = None, expected_n_frames: int | None = None,
-                              match: str = "nearest") -> TriggerResult:
+                              match: str = "nearest", frame_offset: int = 0,
+                              exposure_polarity: str = "auto", trigger_polarity: str = "auto") -> TriggerResult:
     """Locates the trigger frame from a recorded trigger-signal column: the
-    trigger's rising edge is matched to the nearest (or first-after /
-    last-before, per `match`) exposure pulse."""
+    trigger's edge (rising or falling, `trigger_polarity`) is matched to the
+    nearest (or first-after / last-before, per `match`) exposure pulse.
+    Pulse k is frame k - `frame_offset` (pulses recorded before the first
+    saved frame); it used to be frame k whatever the recording."""
     warnings: list[str] = []
-    peak_indices, peak_times = detect_pulse_train(time, exposure, expected_period_s=expected_period_s)
+    peak_indices, peak_times = detect_pulse_train(time, exposure, expected_period_s=expected_period_s,
+                                                  polarity=exposure_polarity)
     if expected_n_frames is not None and len(peak_indices) != expected_n_frames:
         warnings.append(
             f"Detected {len(peak_indices)} exposure pulses, but the loaded video/sequence has "
             f"{expected_n_frames} frames -- double check the peak detection against the plot below."
         )
 
-    trigger_idx = detect_rising_edge(time, trigger)
+    trigger_idx = detect_trigger_edge(time, trigger, trigger_polarity)
     if trigger_idx is None:
-        warnings.append("No rising edge found in the trigger signal.")
+        warnings.append("No edge found in the trigger signal.")
         return TriggerResult(None, None, None, len(peak_indices), peak_times, peak_indices,
                               "trigger signal", warnings)
     trigger_time = float(time[trigger_idx])
@@ -276,14 +333,20 @@ def locate_trigger_by_signal(time: np.ndarray, exposure: np.ndarray, trigger: np
         return TriggerResult(None, None, trigger_time, 0, peak_times, peak_indices, "trigger signal", warnings)
 
     chosen = _nearest_index(peak_indices, trigger_idx, match)
-    return TriggerResult(int(chosen), float(peak_times[chosen]), trigger_time,
+    if expected_n_frames is not None and len(peak_indices) != expected_n_frames + frame_offset:
+        warnings.append(
+            f"Pulse #{chosen} is taken as frame #{chosen - frame_offset}: check the exposure-pulse offset "
+            f"({frame_offset}), the pulse count ({len(peak_indices)}) differs from frames + offset "
+            f"({expected_n_frames + frame_offset}).")
+    return TriggerResult(int(chosen) - frame_offset, float(peak_times[chosen]), trigger_time,
                           len(peak_indices), peak_times, peak_indices, "trigger signal", warnings)
 
 
 def locate_trigger_by_frame_number(time: np.ndarray, exposure: np.ndarray, frame_number: int,
                                     frequency_hz: float | None = None, *, frame_offset: int = 0,
                                     expected_period_s: float | None = None,
-                                    expected_n_frames: int | None = None) -> TriggerResult:
+                                    expected_n_frames: int | None = None,
+                                    exposure_polarity: str = "auto") -> TriggerResult:
     """Locates the trigger frame from a directly-known trigger frame number
     (the camera's own report of which frame it triggered on) plus its
     recording frequency.
@@ -302,7 +365,8 @@ def locate_trigger_by_frame_number(time: np.ndarray, exposure: np.ndarray, frame
     warnings: list[str] = []
     if expected_period_s is None and frequency_hz:
         expected_period_s = 1.0 / frequency_hz
-    peak_indices, peak_times = detect_pulse_train(time, exposure, expected_period_s=expected_period_s)
+    peak_indices, peak_times = detect_pulse_train(time, exposure, expected_period_s=expected_period_s,
+                                                  polarity=exposure_polarity)
     if expected_n_frames is not None and len(peak_indices) != expected_n_frames:
         warnings.append(
             f"Detected {len(peak_indices)} exposure pulses, but the loaded video/sequence has "

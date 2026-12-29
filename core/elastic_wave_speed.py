@@ -19,7 +19,7 @@ B-scan. For the direction being measured (X or Y):
    picking convention in wave/impact testing, robust to the wave's
    amplitude decaying with propagation distance (a single fixed absolute
    threshold would not be).
-3. Fit position = speed * arrival_time + x0 across every position with a
+3. Fit arrival_time = position / speed + t0 across every position with a
    detected arrival -- one linear regression using every column/row in
    the field, not just two points, which is both more precise and comes
    with a directly checkable fit quality (R^2) and a sanity-checkable
@@ -274,6 +274,33 @@ def build_arrival_time_profile(dataset, field_key: str, direction: str, threshol
     return ArrivalTimeProfile(positions=positions, arrival_times=arrival_times, signal=signal, times=times)
 
 
+def speed_from_arrival_times(positions, arrival_times):
+    """Speed and position intercept of a front from (position, arrival
+    time) pairs, whose noise is on the TIME (the threshold crossing is
+    picked at each fixed position): t = x / v + t0 is fitted by least
+    squares and inverted, v = 1 / slope, x(t = 0) = -t0 v. Returns
+    (speed, intercept, r_squared) or (None, None, None) when the times do
+    not change with position.
+
+    Regressing the position on the arrival time instead (as was done)
+    treats the time as exact: the slope is attenuated by var(t_true) /
+    (var(t_true) + var(noise)), e.g. -14.7 % for a 5 km/s wave over 20 mm
+    filmed at 1 Mfps with 0.5 us of noise on the arrival."""
+    x = np.asarray(positions, dtype=float)
+    t = np.asarray(arrival_times, dtype=float)
+    if len(x) < 2 or np.allclose(x, x[0]):
+        return None, None, None
+    inv_speed, t0 = np.polyfit(x, t, 1)
+    if abs(inv_speed) < 1e-300:
+        return None, None, None
+    predicted = inv_speed * x + t0
+    ss_res = float(np.sum((t - predicted) ** 2))
+    ss_tot = float(np.sum((t - np.mean(t)) ** 2))
+    r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
+    speed = 1.0 / inv_speed
+    return float(speed), float(-t0 * speed), float(r_squared)
+
+
 def fit_wave_speed(profile: ArrivalTimeProfile, direction: str, field_key: str, threshold_fraction: float,
                     pixel_size_mm: float | None = None, position_range: tuple | None = None) -> WaveSpeedResult:
     """`position_range`, when given, is (min, max) POSITION (px, along
@@ -304,11 +331,9 @@ def fit_wave_speed(profile: ArrivalTimeProfile, direction: str, field_key: str, 
             "across this region)."
         )
 
-    slope, intercept = np.polyfit(t, x, 1)
-    predicted = slope * t + intercept
-    ss_res = float(np.sum((x - predicted) ** 2))
-    ss_tot = float(np.sum((x - np.mean(x)) ** 2))
-    r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
+    slope, intercept, r_squared = speed_from_arrival_times(x, t)
+    if slope is None:
+        raise WaveSpeedError("The arrival times do not change with position -- can't fit a speed.")
 
     speed_px_per_s = float(slope)
     speed_mm_per_s = speed_px_per_s * pixel_size_mm if pixel_size_mm else None

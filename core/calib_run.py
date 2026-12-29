@@ -24,7 +24,7 @@ from core.calib_library_adapter import (
 from core.calib_priors import validate_priors
 from core.calib_pymc_model import (
     DEFAULT_CHAINS, DEFAULT_DRAWS, DEFAULT_INIT, DEFAULT_NUTS_SAMPLER, DEFAULT_TARGET_ACCEPT, DEFAULT_TUNE,
-    PymcUnavailableError, build_model, pymc_available, sample_model,
+    DEFAULT_MODEL_ERROR_SCALE, PymcUnavailableError, build_model, pymc_available, sample_model,
 )
 from core.calib_diagnostics import convergence_summary
 from core.parallel import OperationCancelled
@@ -257,6 +257,7 @@ def run_calibration(
         target_accept=DEFAULT_TARGET_ACCEPT, init=DEFAULT_INIT,
         covariance_jitter=DEFAULT_COVARIANCE_JITTER,
         nuts_sampler=DEFAULT_NUTS_SAMPLER,
+        model_error_scale=DEFAULT_MODEL_ERROR_SCALE,
     )
     settings.update(sampler_settings or {})
 
@@ -275,7 +276,8 @@ def run_calibration(
 
     _check_cancelled(cancel_check)
 
-    built = build_model(parsed, used_priors, calibration_tests, covariances)
+    built = build_model(parsed, used_priors, calibration_tests, covariances,
+                        model_error_scale=settings["model_error_scale"])
 
     idata = sample_model(
         built,

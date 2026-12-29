@@ -226,25 +226,27 @@ def cut_and_resample(time: np.ndarray, data: np.ndarray, cut_time: float,
     be the sensor's untouched, currently-loaded signal, read fresh for
     every draw rather than trimmed further and further down.
 
-    Mirrors `cut_from`'s own index search + re-zero exactly (the first
-    sample at or after `cut_time` becomes the new t=0), then linearly
-    interpolates that cut-and-rezeroed segment onto `target_time` -- which
-    is also how a specimen sensor recorded on its own clock/sample rate
-    (possibly different from the bar/test acquisition's) ends up expressed
-    on the same time base as the rest of that Monte-Carlo draw's results,
-    resampling it if the two don't already share one. Padded with NaN
-    outside the cut segment's own covered span (no extrapolation), the
-    same convention already used by ui/pages/page_results_export.py's own
-    DIC/strain-gage alignment (`np.interp(..., left=np.nan, right=np.nan)`)."""
+    The sensor is read, by linear interpolation, exactly at the instants
+    `cut_time + target_time` of its own record -- which is also how a
+    specimen sensor recorded on its own clock/sample rate (possibly
+    different from the bar/test acquisition's) ends up expressed on the
+    same time base as the rest of that Monte-Carlo draw's results.
+
+    (This used to mirror `cut_from`: the cut was first rounded to the next
+    sensor sample, which became the new t = 0. That shifted the signal by
+    up to one sensor sample -- a different amount for each Monte-Carlo
+    draw, since each draw has its own `cut_time` -- and, because a draw's
+    time vector usually starts slightly BEFORE 0 (its first sample is the
+    last one at or before the window start), it returned NaN for that
+    first sample.)
+
+    Padded with NaN outside the sensor record's own covered span (no
+    extrapolation), the same convention already used by ui/pages/
+    page_results_export.py's own DIC/strain-gage alignment
+    (`np.interp(..., left=np.nan, right=np.nan)`)."""
     time = np.asarray(time, dtype=float)
     data = np.asarray(data, dtype=float)
     target_time = np.asarray(target_time, dtype=float)
-    if len(time) == 0:
+    if len(time) < 2:
         return np.full(len(target_time), np.nan)
-    idx = int(np.searchsorted(time, cut_time, side="right"))
-    idx = max(0, min(idx, len(time) - 1))
-    cut_t = time[idx:] - time[idx]
-    cut_d = data[idx:]
-    if len(cut_t) < 2:
-        return np.full(len(target_time), np.nan)
-    return np.interp(target_time, cut_t, cut_d, left=np.nan, right=np.nan)
+    return np.interp(float(cut_time) + target_time, time, data, left=np.nan, right=np.nan)

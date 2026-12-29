@@ -65,7 +65,7 @@ class CrackWaveFrame:
     eyy: np.ndarray
     exy: np.ndarray
     correlation: np.ndarray
-    eps_eq: np.ndarray  # von Mises equivalent strain, derived (plane-strain assumption -- see von_mises_strain)
+    eps_eq: np.ndarray  # von Mises equivalent strain, derived (incompressibility, ezz = -(exx + eyy) -- see von_mises_strain)
     # Derived from exx/eyy/exy in __post_init__ when not given (see
     # core.dic_fields): max / min in-plane principal strain and the max
     # in-plane shear strain (e1 - e2)/2 (tensor convention, same as exy).
@@ -160,8 +160,8 @@ def load_dic_export_csv(path: str) -> CrackWaveDataset:
     derives each point's fixed reference position (x0, y0) from its first
     occurrence, and computes the von Mises equivalent strain field per
     frame the same way the rest of the app does
-    (`core.dic_kinematics.von_mises_strain`, plane-strain/ezz=0
-    assumption) since the export CSV itself only carries exx/eyy/exy, not
+    (`core.dic_kinematics.von_mises_strain`, ezz = -(exx + eyy),
+    incompressibility) since the export CSV itself only carries exx/eyy/exy, not
     the derived eps_eq (and the principal / max-shear strains e1, e2, gmax, which
     CrackWaveFrame derives itself). Also recovers a pixel size (mm/px), when the
     export's own u_mm/v_mm columns allow it -- see

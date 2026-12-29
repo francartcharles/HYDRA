@@ -1,4 +1,9 @@
 """
+(November 2026: the calibration now compares the pulses at their real time,
+on one clock -- see core.visco_calibration._predict_pulse -- so where the
+pulse 2 window starts no longer biases the fit; this snapping is optional
+and only chooses which samples are compared.)
+
 Automatic time-alignment of the second (downstream) SHPB free-decay pulse
 window against the first, for ui/pages/page_visco_calib.py.
 
@@ -63,7 +68,7 @@ def align_pulse2(
     search does not wander off and lock onto an unrelated feature of the
     trace (a reflection, a noise burst) elsewhere in the signal."""
     time = np.asarray(full_time, dtype=float)
-    wave = np.abs(np.asarray(full_wave, dtype=float))  # matches how pulse1/pulse2 are built in _on_run
+    wave = np.asarray(full_wave, dtype=float)  # signed, as pulse1/pulse2 are built in _on_run
 
     dt = float(np.median(np.diff(time)))
     if dt <= 0:

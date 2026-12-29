@@ -33,6 +33,7 @@ import scipy.interpolate as sci
 QUANTITY_LABELS = {
     "strain": "Strain (true)", "nominal_strain": "Strain (nominal/engineering)",
     "stress": "Stress (true)", "nominal_stress": "Stress (nominal/engineering)",
+    "nominal_stress_raw": "Stress (nominal F/A0, no friction correction)",
     "strain_rate": "Strain rate", "nominal_strain_rate": "Nominal strain rate",
     "temperature": "Temperature", "displacement": "Displacement",
     "load": "Load", "force_input": "Input-bar force", "force_output": "Output-bar force",
@@ -49,6 +50,7 @@ QUANTITY_LABELS = {
     # per_draw_confinement_quantities) -- these show up in a plain (non-
     # "Confinement / Triaxial") result's own quantity list once computed,
     # since they're just more per-draw keys like any other.
+    "confinement_axial_stress": "Triaxial (in-loop): axial stress on the current section",
     "confinement_radial_stress": "Triaxial (in-loop): radial stress",
     "confinement_pressure": "Triaxial (in-loop): hydrostatic pressure",
     "confinement_deviator": "Triaxial (in-loop): stress deviator",
