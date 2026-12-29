@@ -42,7 +42,10 @@ class SpecialTestsPage(QWidget):
                 "<li><b>Reference strain</b>: the axial strain at which the second calibration "
                 "curve pair (see below) was computed.</li>"
                 "<li><b>alpha00 / alpha0^(l/2)</b>: radial-strain calibration constants, from "
-                "the same simulation as the calibration curves.</li>"
+                "the same simulation as the calibration curves (Forquin et al. 2007, eq. 3). "
+                "Optionally, their values at the reference strain: each coefficient is then "
+                "interpolated linearly with the axial strain, like C1/C2. Leave blank to keep "
+                "it constant.</li>"
                 "<li><b>C1 / C2 / Cell modulus Ev</b> (linear model only): calibration "
                 "constants for the low-strain/high-strain regimes and the cell's own stiffness.</li>"
                 "<li><b>Cell diameter Dcell</b> and the four calibration-curve files (nonlinear "
@@ -79,6 +82,20 @@ class SpecialTestsPage(QWidget):
         self.alpha0_l2_edit.editingFinished.connect(self._on_confine_params_changed)
         self._alpha0_l2_row = LabeledField("alpha0^(l/2) (radial strain calibration, from simulation)", self.alpha0_l2_edit)
         confinement.add(self._alpha0_l2_row)
+
+        # Optional values at the reference strain: blank = coefficient constant.
+        def _optional(value):
+            return "" if value is None else str(value)
+        self.alpha00_ref_edit = QLineEdit(_optional(project.confinement.alpha00_ref))
+        self.alpha00_ref_edit.setPlaceholderText("blank: constant")
+        self.alpha00_ref_edit.editingFinished.connect(self._on_confine_params_changed)
+        self._alpha00_ref_row = LabeledField("alpha00 at the reference strain (optional)", self.alpha00_ref_edit)
+        confinement.add(self._alpha00_ref_row)
+        self.alpha0_l2_ref_edit = QLineEdit(_optional(project.confinement.alpha0_l2_ref))
+        self.alpha0_l2_ref_edit.setPlaceholderText("blank: constant")
+        self.alpha0_l2_ref_edit.editingFinished.connect(self._on_confine_params_changed)
+        self._alpha0_l2_ref_row = LabeledField("alpha0^(l/2) at the reference strain (optional)", self.alpha0_l2_ref_edit)
+        confinement.add(self._alpha0_l2_ref_row)
 
         # -- Linear model fields --------------------------------------
         self.c1_edit = QLineEdit(str(project.confinement.C1))
@@ -174,6 +191,8 @@ class SpecialTestsPage(QWidget):
         self.cell_diameter_edit.setText(str(c.cell_diameter))
         self.alpha00_edit.setText(str(c.alpha00))
         self.alpha0_l2_edit.setText(str(c.alpha0_l2))
+        self.alpha00_ref_edit.setText("" if c.alpha00_ref is None else str(c.alpha00_ref))
+        self.alpha0_l2_ref_edit.setText("" if c.alpha0_l2_ref is None else str(c.alpha0_l2_ref))
         self._sync_confine_visibility()
         self._refresh_calib_status()
 
@@ -183,6 +202,8 @@ class SpecialTestsPage(QWidget):
         self._ref_strain_row.setVisible(checked)
         self._alpha00_row.setVisible(checked)
         self._alpha0_l2_row.setVisible(checked)
+        self._alpha00_ref_row.setVisible(checked)
+        self._alpha0_l2_ref_row.setVisible(checked)
         nonlinear = checked and self.model_combo.currentIndex() == 1
         linear = checked and not nonlinear
         for row in self._linear_rows:
@@ -210,6 +231,15 @@ class SpecialTestsPage(QWidget):
             self.project.confinement.alpha0_l2 = float(self.alpha0_l2_edit.text())
         except ValueError:
             pass  # leave previous values in place; the field still shows what the user typed
+        for edit, name in ((self.alpha00_ref_edit, "alpha00_ref"), (self.alpha0_l2_ref_edit, "alpha0_l2_ref")):
+            text = edit.text().strip()
+            if not text:
+                setattr(self.project.confinement, name, None)   # blank: coefficient constant
+                continue
+            try:
+                setattr(self.project.confinement, name, float(text))
+            except ValueError:
+                pass
 
     def _read_column(self, path):
         values = []

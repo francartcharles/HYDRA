@@ -42,7 +42,8 @@ from core.calib_library_adapter import (
 )
 from core.calib_priors import PRIOR_KINDS, PRIOR_KIND_LABELS, ParamPrior, PriorError, validate_priors
 from core.calib_pymc_model import (
-    DEFAULT_CHAINS, DEFAULT_DRAWS, DEFAULT_INIT, DEFAULT_TARGET_ACCEPT, DEFAULT_TUNE, pymc_available,
+    DEFAULT_CHAINS, DEFAULT_DRAWS, DEFAULT_INIT, DEFAULT_MODEL_ERROR_SCALE, DEFAULT_TARGET_ACCEPT, DEFAULT_TUNE,
+    pymc_available,
 )
 from core.calib_run import CalibRunError, run_calibration
 from core.calib_project_io import (
@@ -347,6 +348,13 @@ class BayesCalibPage(QWidget):
                 "that matrix's own mean diagonal added as a ridge) and re-run -- larger values weaken "
                 "how strongly the measured covariance's exact structure constrains the fit, so use "
                 "the smallest value that clears the warning.</li>"
+                "<li><b>Model error prior</b>: 0.1 by default. The likelihood adds to each test's "
+                "measured covariance a model-error variance (s x RMS of the test)^2, s being a "
+                "relative model error sampled with the other parameters (half-normal prior of this "
+                "scale; reported as <i>model_error</i>). The measured covariance comes from "
+                "Monte-Carlo draws of smooth curves driven by a few inputs: its rank is about the "
+                "number of inputs, so on its own it is singular and cannot absorb the misfit of an "
+                "imperfect equation. 0 restores the former likelihood.</li>"
                 "</ul>"
             ),
         )
@@ -398,6 +406,18 @@ class BayesCalibPage(QWidget):
             "0.01-0.1 if flagged."
         )
         sampler_row2.addWidget(self.covariance_jitter_edit)
+        sampler_row2.addSpacing(16)
+        sampler_row2.addWidget(QLabel("Model error prior"))
+        self.model_error_edit = QLineEdit(str(DEFAULT_MODEL_ERROR_SCALE))
+        self.model_error_edit.setMaximumWidth(70)
+        self.model_error_edit.setToolTip(
+            "Scale of the half-normal prior of the relative model error (default 0.1 = 10 % of each "
+            "test's RMS). The likelihood is N(observed | model, C + (s RMS)^2 I) with s inferred: the "
+            "measured covariance, built from Monte-Carlo draws of smooth curves, is nearly singular "
+            "and cannot carry the misfit of an imperfect model on its own. 0 = former likelihood "
+            "(measured covariance only; may then need the covariance jitter)."
+        )
+        sampler_row2.addWidget(self.model_error_edit)
         sampler_row2.addStretch(1)
         self.sampler_card.add_layout(sampler_row2)
         self.pymc_status_label = QLabel("")
@@ -1203,6 +1223,7 @@ class BayesCalibPage(QWidget):
         self.cores_edit.setText(str(settings.get("cores", self.cores_edit.text())))
         self.target_accept_edit.setText(str(settings.get("target_accept", DEFAULT_TARGET_ACCEPT)))
         self.covariance_jitter_edit.setText(str(settings.get("covariance_jitter", DEFAULT_COVARIANCE_JITTER)))
+        self.model_error_edit.setText(str(settings.get("model_error_scale", DEFAULT_MODEL_ERROR_SCALE)))
         if "init" in settings:
             self._select_combo_by_data(self.init_combo, settings["init"])
 
@@ -1252,6 +1273,7 @@ class BayesCalibPage(QWidget):
             target_accept=float(self.target_accept_edit.text()),
             init=self.init_combo.currentData(),
             covariance_jitter=float(self.covariance_jitter_edit.text()),
+            model_error_scale=max(float(self.model_error_edit.text()), 0.0),
         )
 
     # -- Card 5: Run -----------------------------------------------------------

@@ -29,6 +29,7 @@ from ui.plot_canvas import PlotCanvas
 from core.confinement import (
     linear_cell_radial_stress, nonlinear_cell_radial_stress, laser_stress, stress_invariants,
     radial_strain, volumetric_strain, equivalent_strain, triaxial_synthetic_draws,
+    axial_stress_on_current_section, confinement_input_keys, radial_strain_from_settings,
     strain_rate_from_strain,
 )
 
@@ -44,6 +45,8 @@ QUANTITY_LABELS = {
     "stress_std": "Stress std-dev [MPa]",
     "nominal_strain": "Nominal (engineering) strain [-]",
     "nominal_stress": "Nominal (engineering) stress [MPa]",
+    "nominal_stress_raw": "Nominal stress F/A0, no friction correction [MPa]",
+    "confinement_axial_stress": "Confinement: axial stress on the current section [MPa]",
     "strain_rate": "Strain rate [1/s]",
     "nominal_strain_rate": "Nominal strain rate [1/s]",
     "dic_strain": "DIC Strain (-)",
@@ -986,10 +989,11 @@ class ResultsExportPage(QWidget):
             self.confine_canvas.refresh()
             return
 
-        strain_key = "nominal_strain" if "nominal_strain" in result else "strain"
-        stress_key = "nominal_stress" if "nominal_stress" in result else "stress"
+        # Nominal strain, and nominal stress F/A0 WITHOUT the friction
+        # correction when the run stored it (see confinement_input_keys).
+        strain_key, stress_key = confinement_input_keys(result)
         strain = np.asarray(result[strain_key])
-        axial = np.asarray(result[stress_key])
+        axial_nominal = np.asarray(result[stress_key])
         axial_std = np.asarray(result.get(f"{stress_key}_std", []))
         # Prefers the cell sensor's Monte-Carlo per-draw cut when it was
         # computed for THIS result (already cut per draw and resampled
@@ -1039,20 +1043,25 @@ class ResultsExportPage(QWidget):
             self.confine_canvas.refresh()
             return
 
-        n = min(len(strain), len(axial), len(radial))
-        strain, axial, radial = strain[:n], axial[:n], radial[:n]
-        inv = stress_invariants(axial, radial)
+        n = min(len(strain), len(axial_nominal), len(radial), len(cell_defl))
+        strain, axial_nominal, radial = strain[:n], axial_nominal[:n], radial[:n]
 
         # This app's own strain/stress convention keeps compression
         # positive, but the radial/volumetric/equivalent strain formulas
         # (Special Tests page) use the opposite sign convention: axial
         # strain negative in compression, radial strain positive (the
         # specimen widens) -- negate axial strain going into them only,
-        # leaving the stress-side calculations above untouched.
+        # leaving the stress-side calculations untouched.
         axial_strain_signed = -strain
-        eps_rad = radial_strain(axial_strain_signed, cell_defl[:n], conf.alpha00, conf.alpha0_l2)
+        eps_rad = radial_strain_from_settings(axial_strain_signed, cell_defl[:n], conf)
         eps_v = volumetric_strain(axial_strain_signed, eps_rad)
         eps_eq = equivalent_strain(axial_strain_signed, eps_rad)
+
+        # Axial stress on the specimen's current section, F / (A0 (1 + eps_rad)^2):
+        # the pressure and the deviator are built from it (same as the per-draw
+        # calculation, core.confinement.per_draw_confinement_quantities).
+        axial = axial_stress_on_current_section(axial_nominal, eps_rad)
+        inv = stress_invariants(axial, radial)
 
         # Strain RATES (d/dt of the three strains above) -- outside any
         # Monte-Carlo loop, from this result's own mean curves and time base
@@ -1093,7 +1102,9 @@ class ResultsExportPage(QWidget):
                 specimen_diameter=self.project.specimen.params["D"].mean, laser_velocity=laser_signal,
             )
             m0 = min(n, len(l_stress_full))
-            l_stress = l_stress_full[:m0]
+            l_stress_nominal = l_stress_full[:m0]
+            # Displayed laser axial stress: on the current section too.
+            l_stress = axial_stress_on_current_section(l_stress_nominal, eps_rad[:m0])
             # `laser_signal_std` is the uncertainty of the laser VELOCITY signal
             # (the sensor's own declared +/-%, plus Monte-Carlo alignment jitter),
             # whereas triaxial_synthetic_draws expects the uncertainty of the
@@ -1132,10 +1143,13 @@ class ResultsExportPage(QWidget):
         env_std = {}
         if need_synth:
             try:
+                # Fed with the NOMINAL stresses: the synthetic draws bring each
+                # one to its own draw's current section themselves.
                 synth = triaxial_synthetic_draws(
-                    strain, axial, axial_std, cell_defl[:n], cell_defl_std[:n] if len(cell_defl_std) else None,
+                    strain, axial_nominal, axial_std, cell_defl[:n], cell_defl_std[:n] if len(cell_defl_std) else None,
                     conf, self.project.specimen.params["L"].mean,
-                    laser_stress_value=l_stress, laser_stress_std=l_std, n_draws=200,
+                    laser_stress_value=l_stress_nominal if laser_sensor is not None else None,
+                    laser_stress_std=l_std, n_draws=200,
                     time=result_time if len(result_time) >= 2 else None,
                 )
                 env_std = {q: np.std(np.asarray(v), axis=0) for q, v in synth.items() if q != "strain"}
@@ -1146,7 +1160,8 @@ class ResultsExportPage(QWidget):
             # laser keys above, if any, are left untouched) with the real
             # per-draw std the Processing tab already aggregated.
             real_map = {
-                "axial_stress": f"{stress_key}_std",
+                "axial_stress": ("confinement_axial_stress_std" if "confinement_axial_stress_std" in result
+                                 else f"{stress_key}_std"),
                 "radial_stress": "confinement_radial_stress_std",
                 "pressure": "confinement_pressure_std",
                 "deviator": "confinement_deviator_std",
@@ -1179,7 +1194,7 @@ class ResultsExportPage(QWidget):
 
         sigma = self.project.uncertainty_sigma
         ax.plot(strain, inv.deviator, color="black", label="Stress deviator")
-        ax.plot(strain, axial, color="red", label="Measured axial stress")
+        ax.plot(strain, axial, color="red", label="Axial stress (current section)")
         ax.plot(strain, inv.pressure, color="blue", label="Hydrostatic pressure")
         ax.plot(strain, radial, color="green", label="Radial stress")
         if env_std:

@@ -887,7 +887,8 @@ class CorrectionsPage(QWidget):
                 return
             fn = dispersion.no_correction
             kwargs = dict(ib=ib_for_run, ob=ob_for_run, specimen=project.specimen, timet=self._timet,
-                          xd1=xd["xd1"], xd2=xd["xd2"], sg_unc_d=sg_unc_d)
+                          xd1=xd["xd1"], xd2=xd["xd2"], sg_unc_d=sg_unc_d,
+                          time_convention=project.shpb.time_convention)
         elif not direct_impact and not viscoelastic:
             if self._timet is None:
                 self.status_label.setText("Load a time file first.")
@@ -905,7 +906,8 @@ class CorrectionsPage(QWidget):
                           tm_value=(project.thermal.melting_temperature_k, project.thermal.melting_exponent),
                           table_ib=project.material_table_ib, table_ob=project.material_table_ob,
                           n_workers=project.n_workers,
-                          max_normalized_freq=self._max_normalized_freq_for_run())
+                          max_normalized_freq=self._max_normalized_freq_for_run(),
+                          time_convention=project.shpb.time_convention)
         else:
             if self._timet is None:
                 self.status_label.setText("Load a time file first.")
@@ -925,6 +927,16 @@ class CorrectionsPage(QWidget):
             "direct_impact": direct_impact, "mode_index": mode_index,
             "xd1": kwargs["xd1"], "xd2": kwargs["xd2"],
             "timet": self._timet, "time_pulse": self._time_pulse,
+            # How the three windows were cut -- checked by the Processing page
+            # before it uses this corrected signal (see _stored_correction_problem
+            # in ui/pages/page_process.py).
+            "window_cut_version": dispersion.WINDOW_CUT_VERSION,
+            "time_convention": kwargs.get("time_convention", project.shpb.time_convention),
+            "plat_check": bool(kwargs.get("plat_check", project.shpb.plat_check)),
+            # bar model of a viscoelastic correction, used again by the Processing page
+            # to convert the corrected waves into forces and velocities
+            **({"visco_model_key": project.viscoelastic.model_key,
+                "visco_params": dict(project.viscoelastic.params)} if viscoelastic else {}),
         }
         if no_correction_selected:
             self.status_label.setText("Cutting windows (no dispersion correction)…")
@@ -950,8 +962,11 @@ class CorrectionsPage(QWidget):
     def _on_finished(self, result):
         self.run_button.setEnabled(True)
         self.autocut_button.setEnabled(True)
+        convention = {"same_instant": "Same instant", "follow_wave_front": "Follow the wave front"}.get(
+            self._pending_meta.get("time_convention"), "?")
         self.status_label.setText("Done. This corrected signal is now available to the Processing page "
-                                   "(\"Use dispersion-corrected signal\" option).")
+                                   "(\"Use dispersion-corrected signal\" option). Transmitted window cut with the "
+                                   f"\"{convention}\" time convention (Processing page setting).")
         self.project.last_correction = {**self._pending_meta, "result": result}
         self.canvas.clear()
         ax1 = self.canvas.figure.add_subplot(211)

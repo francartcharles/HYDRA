@@ -35,6 +35,7 @@ _ASSETS_DIR = Path(__file__).resolve().parent.parent.parent / "assets" / "bridge
 _BRIDGE_IMAGES = {
     BridgeType.QUARTER: "quarter_bridge.png",
     BridgeType.HALF: "half_bridge.png",
+    BridgeType.HALF_AXIAL: "half_bridge_axial.png",
     BridgeType.FULL: "full_bridge.png",
 }
 
@@ -79,9 +80,17 @@ class CPGCalcPage(QWidget):
                 "<p>Selects the Wheatstone bridge wiring used for this bar's strain-gage "
                 "measurement -- Quarter, Half or Full bridge.</p>"
                 "<p><b>Technical detail:</b> the bridge type sets the formula used to convert "
-                "bridge voltage into strain, and determines whether the bar's Poisson ratio "
-                "enters that formula (a Half bridge typically does; the \"Bar Poisson Ratio\" "
-                "row below shows/hides itself accordingly).</p>"
+                "bridge voltage into strain (eps = axial strain, nu = bar Poisson ratio):</p>"
+                "<ul>"
+                "<li><b>Quarter</b>: one axial gage, V/Vex = GF eps/4.</li>"
+                "<li><b>Half (axial + transverse)</b>: an axial and a transverse gage in "
+                "adjacent arms, V/Vex = GF eps (1+nu)/4.</li>"
+                "<li><b>Half (2 opposite axial)</b>: two axial gages diametrically opposite on "
+                "the bar, in opposite arms (the usual SHPB mounting, cancels bending), "
+                "V/Vex = GF eps/2 -- no Poisson ratio.</li>"
+                "<li><b>Full</b>: two axial and two transverse gages, V/Vex = GF eps (1+nu)/2.</li>"
+                "</ul>"
+                "<p>The \"Bar Poisson Ratio\" row shows itself only when the wiring needs it.</p>"
             ),
         )
         button_row = QHBoxLayout()
@@ -89,7 +98,7 @@ class CPGCalcPage(QWidget):
         self.bridge_group = QButtonGroup(self)
         self.bridge_group.setExclusive(True)
         self._bridge_buttons = {}
-        for bt in (BridgeType.QUARTER, BridgeType.HALF, BridgeType.FULL):
+        for bt in (BridgeType.QUARTER, BridgeType.HALF, BridgeType.HALF_AXIAL, BridgeType.FULL):
             btn = QToolButton()
             btn.setObjectName("bridgeButton")
             btn.setCheckable(True)

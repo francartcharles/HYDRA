@@ -13,6 +13,7 @@ next porting step rather than guessed at.
 from __future__ import annotations
 
 import math
+import warnings
 import numpy as np
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTabWidget, QPushButton, QLabel, QHBoxLayout,
@@ -28,7 +29,7 @@ from core.specimen_sensor_alignment import (
     specimen_sensor_cut_points_shpb, specimen_sensor_cut_points_direct_impact,
 )
 from core.custom_sensor import cut_and_resample
-from core.confinement import fit_nonlinear_calibration, per_draw_confinement_quantities
+from core.confinement import confinement_input_keys, fit_nonlinear_calibration, per_draw_confinement_quantities
 from core.wave_alignment import predicted_transmitted_wave, best_alignment_shift
 from core.toe_correction import (
     detect_linear_region, fit_linear_region,
@@ -84,12 +85,66 @@ def _aggregate_quantities(per_draw: list[dict]) -> dict:
             continue
         min_len = min(len(a) for a in arrays)
         stacked = np.array([a[:min_len] for a in arrays])
+        if key.startswith("balance_quality") and stacked.dtype.kind == "f":
+            # equilibrium ratios are NaN where undefined (core.process_shpb._safe_ratio):
+            # statistics over the draws where they are defined
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                out[key] = np.nanmean(stacked, axis=0)
+                out[f"{key}_std"] = np.nanstd(stacked, axis=0)
+            continue
         out[key] = stacked.mean(axis=0)
         out[f"{key}_std"] = stacked.std(axis=0)
     return out
 
 
 PRE_TOE_SUFFIX = "_pre_toe"
+
+# Order of the SHPB tab's "Time convention" list (core.dispersion.TIME_CONVENTIONS).
+_TIME_CONVENTION_KEYS = ("same_instant", "follow_wave_front")
+
+
+def _time_convention_index(key) -> int:
+    return _TIME_CONVENTION_KEYS.index(key) if key in _TIME_CONVENTION_KEYS else 0
+
+
+def _viscoelastic_options(corr, project) -> dict:
+    """disp_ela / disp_visco and the bar model for a run on a stored
+    dispersion-corrected signal. A viscoelastic correction (mode 2) is
+    processed with the viscoelastic bars' own complex modulus, applied in the
+    frequency domain (core.process_shpb.viscoelastic_bar_response), with the
+    model and parameters the correction was run with. (Before, its waves
+    were converted to forces with the bars' elastic modulus: the
+    viscoelastic branch of the processing was never switched on.)"""
+    if corr is None:
+        return dict(disp_ela=False)
+    if corr.get("mode_index") == 2:
+        return dict(disp_ela=False, disp_visco=True,
+                    visco_model_key=corr.get("visco_model_key") or project.viscoelastic.model_key,
+                    visco_params=dict(corr.get("visco_params") or project.viscoelastic.params))
+    return dict(disp_ela=True)
+
+
+def _stored_correction_problem(corr: dict, time_convention: str, plat_check: bool):
+    """Why a stored Dispersion Corrections run can't be used by the SHPB
+    processing as it is now set up (None if it can). The corrected windows
+    are cut on the Corrections page: they carry the time convention and the
+    platen treatment of that run."""
+    if corr.get("mode_index") == 2:
+        return None   # viscoelastic: three hand-placed windows, no convention / platen delay involved
+    if corr.get("window_cut_version") != 2:
+        return ("The stored corrected signal was computed by an earlier version (other window cut: platens as "
+                "a delay, transmitted wave always read L/c later). Re-run the Dispersion Corrections page.")
+    if corr.get("time_convention", "same_instant") != time_convention:
+        labels = {"same_instant": "Same instant", "follow_wave_front": "Follow the wave front"}
+        return (f"The stored corrected signal was cut with the \"{labels.get(corr.get('time_convention'), '?')}\" "
+                f"time convention, not \"{labels.get(time_convention, '?')}\" -- re-run the Dispersion "
+                "Corrections page (or switch the time convention back).")
+    if bool(corr.get("plat_check", plat_check)) != bool(plat_check):
+        return ("The stored corrected signal was computed with the \"Platens\" option "
+                f"{'on' if corr.get('plat_check') else 'off'}, now {'on' if plat_check else 'off'} -- "
+                "re-run the Dispersion Corrections page.")
+    return None
 
 
 def _pre_toe_quantities(original_per_draw: list[dict]) -> dict:
@@ -959,10 +1014,29 @@ class _QSTab(QWidget):
         all_stress, all_strain = [], []
         per_draw = []
 
+        # Specimen geometry of the Test Setup page, as on the SHPB and Direct
+        # Impact tabs: a square/rectangular compression specimen or a flat
+        # tension specimen uses width x thickness (not pi D^2 / 4), and the
+        # hat-shaped / double / simple shear specimens their own section and
+        # gauge length. (comp_check / tens_check used to be forced to 1 --
+        # circular section -- and shear_check was not passed at all, so every
+        # shear specimen was processed as a simple-shear one.)
+        geometry = project.geometry
+        geometry_opts = dict(type_check=type_check)
+        if type_check == 1:
+            geometry_opts["comp_check"] = 2 if geometry == "Square/Rectangular" else 1
+        elif type_check == 2:
+            geometry_opts["tens_check"] = 2 if geometry == "Flat" else 1
+        elif type_check == 4:
+            shear_map = {"Hat-shaped": 1, "Double shear": 2, "Simple shear": 3}
+            if geometry not in shear_map:
+                self.status_label.setText(
+                    "Shear kinematics: choose the shear specimen geometry (hat-shaped, double or simple shear) "
+                    "on the Test Setup page first.")
+                return
+            geometry_opts["shear_check"] = shear_map[geometry]
         qs_context = dict(
-            type_check=type_check,
-            comp_check=1 if type_check == 1 else 0,
-            tens_check=1 if type_check == 2 else 0,
+            **geometry_opts,
             displacement=disp, load=load, timet=timet,
             specimen=specimen,
             t0=project.thermal.initial_temperature_k,
@@ -999,8 +1073,9 @@ class _QSTab(QWidget):
             }
             if confinement_active:
                 try:
-                    strain_for_conf = draw.get("nominal_strain", draw["strain"])
-                    stress_for_conf = draw.get("nominal_stress", draw["stress"])
+                    # nominal strain / nominal stress F/A0 without friction correction
+                    _sk, _tk = confinement_input_keys(draw)
+                    strain_for_conf, stress_for_conf = draw[_sk], draw[_tk]
                     draw.update(per_draw_confinement_quantities(
                         strain_for_conf, stress_for_conf, cell_signal,
                         project.confinement, specimen_initial_length,
@@ -1162,6 +1237,22 @@ class _SHPBTab(QWidget):
         self.force_combo.addItems(["Input-bar force", "Output-bar force", "Average force (input & output)"])
         self.force_combo.setCurrentIndex(1)  # Output-bar force by default
         corrections.add(LabeledField("Force used for stress", self.force_combo))
+        self.time_convention_combo = QComboBox()
+        self.time_convention_combo.addItems(["Same instant (both specimen faces at time t)", "Follow the wave front (transmitted wave read L/c later)"])
+        self.time_convention_combo.setToolTip(
+            "When the transmitted wave (and a specimen-mounted sensor) is read.\n"
+            "Same instant: each wave is brought back to its own bar end, so the input and output forces and "
+            "velocities -- and the confinement-cell gage -- are taken at the same physical instant t "
+            "(t = 0: arrival of the wave on the specimen's input face).\n"
+            "Follow the wave front: the original convention -- the transmitted wave is read one specimen "
+            "transit time L/sqrt(E/rho) later and the specimen-mounted sensor half a transit later, so the "
+            "three signals start together. With the average force both are second-order accurate on the "
+            "stress, but the strain is then biased (the two face velocities are not taken at the same "
+            "instant): on an elastic specimen the apparent modulus comes out 5 to 40 % too high.\n"
+            "Needs the specimen's E and rho. Applies to the raw-signal windows; a dispersion-corrected "
+            "signal is cut with the convention selected when the Corrections page was run."
+        )
+        corrections.add(LabeledField("Time convention", self.time_convention_combo))
         layout.addWidget(corrections)
 
         sensor_align = Card(
@@ -1280,6 +1371,7 @@ class _SHPBTab(QWidget):
         self.inertia_check.toggled.connect(self._on_settings_changed)
         self.friction_edit.editingFinished.connect(self._on_settings_changed)
         self.force_combo.currentIndexChanged.connect(self._on_settings_changed)
+        self.time_convention_combo.currentIndexChanged.connect(self._on_settings_changed)
         self.gage_ib_edit.editingFinished.connect(self._on_settings_changed)
         self.gage_ob_edit.editingFinished.connect(self._on_settings_changed)
         for e in self.k_edits:
@@ -1680,6 +1772,7 @@ class _SHPBTab(QWidget):
         s.punch_check = self.punch_check.isChecked()
         s.inertia_check = self.inertia_check.isChecked()
         s.force_check = self.force_combo.currentIndex() + 1
+        s.time_convention = _TIME_CONVENTION_KEYS[self.time_convention_combo.currentIndex()]
         try:
             s.friction_coefficient = float(self.friction_edit.text())
         except ValueError:
@@ -1721,6 +1814,7 @@ class _SHPBTab(QWidget):
             self.heat_check, self.plat_check, self.punch_check, self.inertia_check,
             self.force_combo, self.friction_edit, self.gage_ib_edit, self.gage_ob_edit,
             *self.k_edits, self.sk_check, *self.sk_edits, self.use_corrected_check,
+            self.time_convention_combo,
         ]
         for w in widgets:
             w.blockSignals(True)
@@ -1730,6 +1824,7 @@ class _SHPBTab(QWidget):
             self.punch_check.setChecked(s.punch_check)
             self.inertia_check.setChecked(s.inertia_check)
             self.force_combo.setCurrentIndex(s.force_check - 1)
+            self.time_convention_combo.setCurrentIndex(_time_convention_index(s.time_convention))
             self.friction_edit.setText(str(s.friction_coefficient))
             self.gage_ib_edit.setText(str(s.gage_temp_ib))
             self.gage_ob_edit.setText(str(s.gage_temp_ob))
@@ -1837,6 +1932,7 @@ class _SHPBTab(QWidget):
                 input_gage_position=ib.params["PG"].mean, c0_input_bar=ib.params["C0"].mean,
                 sample_length=sp.params["L"].mean, c0_sample=c0_sample,
                 use_platens=use_platens, platens_length=plat.params["L"].mean, c0_platens=c0_platens,
+                include_half_specimen=self.project.shpb.time_convention == "follow_wave_front",
             )
         except (KeyError, ZeroDivisionError, ValueError) as exc:
             if status_label:
@@ -1851,9 +1947,12 @@ class _SHPBTab(QWidget):
         sensor.cut_from(cut_point)
         if status_label:
             platen_part = f" + platen {dt.platen_term:.4g} s" if use_platens else ""
+            specimen_part = (f" + half-specimen {dt.specimen_term:.4g} s"
+                             if self.project.shpb.time_convention == "follow_wave_front" else
+                             "; read at the arrival on the specimen's input face, \"Same instant\" time convention")
             status_label.setText(
                 f"Cut at t = {cut_point:.6g} s (incident wave start {xd1:.6g} s + travel time {dt.total:.6g} s = "
-                f"bar {dt.bar_term:.4g} s{platen_part} + half-specimen {dt.specimen_term:.4g} s). "
+                f"bar {dt.bar_term:.4g} s{platen_part}{specimen_part}). "
                 f"{len(sensor.data)} points remain."
             )
 
@@ -1895,6 +1994,10 @@ class _SHPBTab(QWidget):
                     "available yet -- run the Dispersion Corrections page first."
                 )
                 return None
+            problem = _stored_correction_problem(corr, project.shpb.time_convention, self.plat_check.isChecked())
+            if problem:
+                self.wave_align_status_label.setText(problem)
+                return None
             result = corr["result"]
             time1 = np.asarray(result.time)
             incident, reflected, transmitted = result.incident_corrected, result.reflected_corrected, result.transmitted_corrected
@@ -1904,9 +2007,14 @@ class _SHPBTab(QWidget):
                 self.wave_align_status_label.setText("Select the incident pulse window above (and load a time file) first.")
                 return None
             xd1, xd2 = window
-            time1, incident, reflected, transmitted = _cut_two_bar_windows(
-                project.input_bar, project.output_bar, project.specimen, self._timet, xd1, xd2, np.array([1.0])
-            )
+            try:
+                time1, incident, reflected, transmitted = _cut_two_bar_windows(
+                    project.input_bar, project.output_bar, project.specimen, self._timet, xd1, xd2, np.array([1.0]),
+                    time_convention=project.shpb.time_convention,
+                )
+            except ValueError as exc:
+                self.wave_align_status_label.setText(str(exc))
+                return None
         if len(time1) < 2:
             self.wave_align_status_label.setText("The cut window is too short to preview.")
             return None
@@ -1988,6 +2096,17 @@ class _SHPBTab(QWidget):
         if self._wave_align_data is None:
             self.wave_align_status_label.setText("Refresh the preview first.")
             return
+        if self.project.shpb.time_convention == "follow_wave_front":
+            # In this convention the transmitted wave is deliberately read one
+            # specimen transit later than the input force: superposing the two
+            # forces would just cancel that shift (and not the half-transit of
+            # a specimen-mounted sensor), i.e. silently switch conventions.
+            self.wave_align_status_label.setText(
+                "Auto-align is not available with the \"Follow the wave front\" time convention: it would "
+                "cancel the specimen transit time this convention adds to the transmitted wave. Use the "
+                "slider, or the \"Same instant\" convention."
+            )
+            return
         data = self._wave_align_data
         max_shift = self.wave_align_slider.maximum()
         shift = best_alignment_shift(data["f_transmitted_measured"], data["f_transmitted_theoretical"], max_shift)
@@ -2011,9 +2130,20 @@ class _SHPBTab(QWidget):
             return
         shift_samples = self.wave_align_slider.value()
         dt = self._wave_align_data["dt"]
-        self.project.shpb.output_window_offset = shift_samples * dt
+        # The preview moves the measured transmitted force `shift_samples`
+        # samples LATER (np.roll in _draw_wave_alignment, same convention as
+        # best_alignment_shift). In the processing, `output_window_offset` is
+        # ADDED to the start of the transmitted window (process_shpb's
+        # ssxd1 / the shift of the corrected signal), which makes the wave
+        # appear EARLIER in the window -- hence the minus sign: applying the
+        # previewed shift must start the window `shift_samples` EARLIER.
+        # (The offset used to be applied with the opposite sign of what the
+        # preview showed.)
+        offset = -shift_samples * dt
+        self.project.shpb.output_window_offset = offset
         self.wave_align_status_label.setText(
-            f"Applied: output-window offset set to {shift_samples * dt:.6g} s ({shift_samples} samples). "
+            f"Applied: transmitted wave moved {shift_samples} samples ({shift_samples * dt:.6g} s) later, as "
+            f"previewed (output-window offset = {offset:.6g} s). "
             "This replaces any previous offset -- click \"Process all Monte-Carlo draws\" below to use it."
         )
 
@@ -2032,6 +2162,10 @@ class _SHPBTab(QWidget):
                 return
             if corr["timet"] is None:
                 self.status_label.setText("The stored corrected signal has no time base recorded -- re-run Corrections.")
+                return
+            problem = _stored_correction_problem(corr, project.shpb.time_convention, self.plat_check.isChecked())
+            if problem:
+                self.status_label.setText(problem)
                 return
             xd1, xd2 = corr["xd1"], corr["xd2"]
             timet = corr["timet"]
@@ -2083,7 +2217,8 @@ class _SHPBTab(QWidget):
             inertia_check=self.inertia_check.isChecked(),
             force_check=self.force_combo.currentIndex() + 1,
             sk_check=self.sk_check.isChecked(),
-            disp_ela=use_corrected,
+            **_viscoelastic_options(corr if use_corrected else None, project),
+            time_convention=project.shpb.time_convention,
             **mode_opts,
         )
         AA = None
@@ -2127,6 +2262,7 @@ class _SHPBTab(QWidget):
                     use_platens=options.plat_check,
                     platens_length_pa=plat_arrays.get("L"), platens_elastic_modulus_pa=plat_arrays.get("e"),
                     platens_density_pa=plat_arrays.get("rho"),
+                    include_half_specimen=project.shpb.time_convention == "follow_wave_front",
                 )
                 # Declared measurement uncertainty (CustomSensor.
                 # uncertainty_band_raw(), on the calibrated_data_raw()
@@ -2220,6 +2356,8 @@ class _SHPBTab(QWidget):
                     "force_average": res.force_average, "time": res.time,
                     "inertia_stress": res.inertia_stress, "friction_stress": res.friction_stress,
                     "punch_strain": res.punch_strain,
+                    # F/A0 before the friction correction -- fed to the confinement analysis
+                    **({"nominal_stress_raw": res.nominal_stress_raw} if friction_coeff != 0 and res.nominal_stress_raw else {}),
                     "balance_quality_force": res.balance_quality_force,
                     "balance_quality_waves": res.balance_quality_waves,
                     "balance_quality_force_instant": res.balance_quality_force_instant,
@@ -2234,8 +2372,9 @@ class _SHPBTab(QWidget):
                     )
                 if confinement_active:
                     try:
-                        strain_for_conf = draw.get("nominal_strain", draw["strain"])
-                        stress_for_conf = draw.get("nominal_stress", draw["stress"])
+                        # nominal strain / nominal stress F/A0 without friction correction
+                        _sk, _tk = confinement_input_keys(draw)
+                        strain_for_conf, stress_for_conf = draw[_sk], draw[_tk]
                         draw.update(per_draw_confinement_quantities(
                             strain_for_conf, stress_for_conf, draw[f"sensor_{cell_idx}_signal"],
                             project.confinement, specimen_initial_length,
@@ -3388,7 +3527,7 @@ class _DITab(QWidget):
             punch_check=self.punch_check.isChecked(),
             inertia_check=self.inertia_check.isChecked(),
             sk_check=self.sk_check.isChecked(),
-            disp_ela=use_corrected,
+            **_viscoelastic_options(corr if use_corrected else None, project),
             **mode_opts,
         )
 
@@ -3496,6 +3635,8 @@ class _DITab(QWidget):
                     "force_output": res.force_output, "time": res.time,
                     "inertia_stress": res.inertia_stress, "friction_stress": res.friction_stress,
                     "punch_strain": res.punch_strain,
+                    # F/A0 before the friction correction -- fed to the confinement analysis
+                    **({"nominal_stress_raw": res.nominal_stress_raw} if friction_coeff != 0 and res.nominal_stress_raw else {}),
                 }
                 for idx, sensor in mc_sensors:
                     raw_time = sensor.effective_raw_time()
@@ -3507,8 +3648,9 @@ class _DITab(QWidget):
                     )
                 if confinement_active:
                     try:
-                        strain_for_conf = draw.get("nominal_strain", draw["strain"])
-                        stress_for_conf = draw.get("nominal_stress", draw["stress"])
+                        # nominal strain / nominal stress F/A0 without friction correction
+                        _sk, _tk = confinement_input_keys(draw)
+                        strain_for_conf, stress_for_conf = draw[_sk], draw[_tk]
                         draw.update(per_draw_confinement_quantities(
                             strain_for_conf, stress_for_conf, draw[f"sensor_{cell_idx}_signal"],
                             project.confinement, specimen_initial_length,

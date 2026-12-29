@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from ui.widgets import Card, LabeledField, make_scroll_page
 from ui.plot_canvas import PlotCanvas
 from core.covariance import compute_covariance_matrix, interpolate_draws_to_common_grid, QUANTITY_LABELS
-from core.confinement import triaxial_synthetic_draws, laser_stress as laser_stress_fn
+from core.confinement import triaxial_synthetic_draws, laser_stress as laser_stress_fn, confinement_input_keys
 from core.project import CovarianceLibraryEntry
 from core.covariance_library_io import (
     CovarianceLibraryIOError, export_covariance_library, import_covariance_library, unique_entry_name,
@@ -436,8 +436,9 @@ class CovariancePage(QWidget):
         if cell_sensor is None:
             return None
 
-        strain_key = "nominal_strain" if "nominal_strain" in result else "strain"
-        stress_key = "nominal_stress" if "nominal_stress" in result else "stress"
+        # Nominal strain / nominal stress without friction correction (see
+        # core.confinement.confinement_input_keys).
+        strain_key, stress_key = confinement_input_keys(result)
         strain = np.asarray(result[strain_key])
         axial = np.asarray(result[stress_key])
         axial_std = np.asarray(result.get(f"{stress_key}_std", []))
@@ -487,7 +488,9 @@ class CovariancePage(QWidget):
                     s[0] = 0.0
                 real_strain.append(s)
             gage_map = {
-                "axial_stress": stress_key, "radial_stress": "confinement_radial_stress",
+                # axial stress on the current section when this run computed it per draw
+                "axial_stress": "confinement_axial_stress" if "confinement_axial_stress" in raw_draws else stress_key,
+                "radial_stress": "confinement_radial_stress",
                 "pressure": "confinement_pressure", "deviator": "confinement_deviator",
                 "radial_strain": "confinement_radial_strain",
                 "volumetric_strain": "confinement_volumetric_strain",

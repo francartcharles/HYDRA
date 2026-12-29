@@ -168,18 +168,16 @@ class ViscoCalibPage(QWidget):
                 "<ul>"
                 "<li><b>Time file / Wave file</b>: the full recorded signal, containing both "
                 "pulses.</li>"
-                "<li><b>Auto-align Pulse 2 window to Pulse 1</b> (recommended): once both "
-                "windows are roughly dragged, snaps Pulse 2's exact start to whichever nearby "
-                "position best matches Pulse 1's shape, for sub-sample-precision alignment a "
-                "mouse drag alone can't achieve.</li>"
-                "<li><b>Search margin</b>: how far around the dragged position the auto-align "
+                "<li><b>Snap Pulse 2 window to Pulse 1's shape</b> (optional): moves Pulse 2's "
+                "window to the nearby position whose shape best matches Pulse 1.</li>"
+                "<li><b>Search margin</b>: how far around the dragged position the snapping "
                 "search looks -- leave blank to pick it automatically.</li>"
-                "<li><b>Re-align now</b>: re-runs the auto-align manually, e.g. with auto-align "
-                "unchecked.</li>"
+                "<li><b>Re-align now</b>: runs the snapping once.</li>"
                 "</ul>"
-                "<p><b>Technical detail:</b> auto-alignment removes the arbitrary few-sample "
-                "placement error that a manual drag alone would otherwise bake into the fit, "
-                "using Pearson correlation against Pulse 1's shape.</p>"
+                "<p><b>Technical detail:</b> both pulses are used signed and on one clock: the "
+                "predicted Pulse 2 is Pulse 1 propagated over the distance between the gauges, "
+                "compared with the measured Pulse 2 at its real time. The time of flight is part "
+                "of the fit, so the window position does not bias it.</p>"
             ),
         )
         self.time_file_row = TimeSourceRow("Time file (.txt)")
@@ -211,8 +209,8 @@ class ViscoCalibPage(QWidget):
         signal_card.add(self.picker)
 
         align_row = QHBoxLayout()
-        self.auto_align_checkbox = QCheckBox("Auto-align Pulse 2 window to Pulse 1 (recommended)")
-        self.auto_align_checkbox.setChecked(True)
+        self.auto_align_checkbox = QCheckBox("Snap Pulse 2 window to Pulse 1's shape")
+        self.auto_align_checkbox.setChecked(False)
         self.auto_align_checkbox.toggled.connect(lambda _checked: self._maybe_auto_align_pulse2())
         align_row.addWidget(self.auto_align_checkbox)
         align_row.addSpacing(16)
@@ -227,10 +225,10 @@ class ViscoCalibPage(QWidget):
         align_row.addStretch(1)
         signal_card.add_layout(align_row)
         align_hint = QLabel(
-            "Dragging Pulse 2's window sets its width and rough position only — its exact start is "
-            "then snapped to whichever nearby position best matches Pulse 1's shape (Pearson "
-            "correlation, sub-sample precision), which a mouse drag alone cannot achieve. This "
-            "removes the arbitrary few-sample placement error that otherwise biases the fit."
+            "The fit compares the predicted and measured Pulse 2 at their real time (one clock for "
+            "both windows): where the Pulse 2 window starts only decides which samples are compared, "
+            "it does not shift the measurement. Snapping is therefore optional; it moves the window "
+            "to where the shape best matches Pulse 1, nothing else."
         )
         align_hint.setObjectName("cardSubtitle")
         align_hint.setWordWrap(True)
@@ -910,10 +908,16 @@ class ViscoCalibPage(QWidget):
         i2 = int(np.searchsorted(self._timet, window1[1], side="right") - 1)
         i3 = int(np.searchsorted(self._timet, window2[0], side="right") - 1)
         i4 = int(np.searchsorted(self._timet, window2[1], side="right") - 1)
+        # Signed pulses on ONE clock (origin: start of the pulse 1 window):
+        # the model propagates pulse 1 over z1 and is compared with pulse 2
+        # at its real time, so the time of flight -- which carries the
+        # modulus -- is part of the fit. (The pulses used to be rectified
+        # with np.abs, which a linear propagation model cannot represent, and
+        # pulse 2 was taken on its own time origin.)
         time1 = self._timet[i1:i2] - window1[0]
-        pulse1 = np.abs(self._wave[i1:i2])
-        time2 = self._timet[i3:i4] - window2[0]
-        pulse2 = np.abs(self._wave[i3:i4])
+        pulse1 = np.asarray(self._wave[i1:i2], dtype=float)
+        time2 = self._timet[i3:i4] - window1[0]
+        pulse2 = np.asarray(self._wave[i3:i4], dtype=float)
 
         mode = self.mode_combo.currentIndex()
         self._last_mode = mode
@@ -1068,7 +1072,7 @@ class ViscoCalibPage(QWidget):
             ax = self.canvas.figure.add_subplot(111)
         ax.plot(result.time1, result.pulse1, color="red", label="Pulse 1 (measured)")
         ax.plot(result.time2, result.pulse2, color="blue", label="Pulse 2 (measured)")
-        ax.plot(result.time1, result.predicted_pulse[: len(result.time1)], color="green", linestyle="--", label="Predicted pulse 2")
+        ax.plot(result.time2, result.predicted_pulse[: len(result.time2)], color="green", linestyle="--", label="Predicted pulse 2")
         ax.set_xlabel("Time (s)")
         ax.set_ylabel("Amplitude")
         ax.legend(fontsize=7 if is_bayesian else 8)
@@ -1089,7 +1093,10 @@ class ViscoCalibPage(QWidget):
             header = (
                 f"[{model.display_name}]  {score_label} = {result.score_mean:.4g} ± "
                 f"{result.score_std:.4g}  (best single evaluation: {result.best_score:.4g}, "
-                f"after {result.n_evaluations} forward-model evaluations, converged at #{result.converged_at + 1})"
+                f"after {result.n_evaluations} forward-model evaluations, converged at #{result.converged_at + 1}; "
+                f"{result.effective_data_points:.0f} independent residuals, posterior sample ESS "
+                f"{result.posterior_ess:.0f}; time-of-flight residual {result.time_shift_s * 1e6:+.3f} us, "
+                f"uncertainty used {result.tof_sigma_s * 1e6:.3f} us)"
             )
             self.result_label.setText(
                 header + "\n" + self._format_params(result.means, result.stds, model, result.hyper_names)
@@ -1100,7 +1107,10 @@ class ViscoCalibPage(QWidget):
             self.corner_card.setVisible(True)
         else:
             score_label = SCORE_SHORT_LABELS[result.metric]
-            self.result_label.setText(f"[{model.display_name}]  {score_label} = {result.score:.4g}")
+            self.result_label.setText(
+                f"[{model.display_name}]  {score_label} = {result.score:.4g} after a time shift of "
+                f"{result.time_shift_s * 1e6:+.3f} us (measured pulse 2 later than predicted when > 0); "
+                f"at the real time: {result.strict_score:.4g}")
             self.interdep_card.setVisible(False)
             self.corner_card.setVisible(False)
 

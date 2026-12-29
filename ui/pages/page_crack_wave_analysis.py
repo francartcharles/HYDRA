@@ -2011,6 +2011,25 @@ class CrackWaveAnalysisPage(QWidget):
         plane_row.addWidget(self.plane_strain_radio)
         plane_row.addStretch(1)
         material_card.add_layout(plane_row)
+        dynamic_row = QHBoxLayout()
+        self.dynamic_k_check = QCheckBox("Dynamic crack-tip field (running crack)")
+        self.dynamic_k_check.setChecked(False)
+        self.dynamic_k_check.setToolTip(
+            "K_I/K_II are fitted with the near-tip field of a crack running at the local tip speed "
+            "(core.dynamic_crack: Freund's steady-state field, speed from the tip track over 5 frames) "
+            "instead of the static Williams field. Needs the density. The difference grows with "
+            "v/c_R: a few % at 0.2 c_R, tens of % near the Rayleigh speed. The interaction "
+            "integral stays static.")
+        dynamic_row.addWidget(self.dynamic_k_check)
+        dynamic_row.addWidget(QLabel("Density"))
+        self.k_density_spin = QDoubleSpinBox()
+        self.k_density_spin.setRange(1.0, 30000.0)
+        self.k_density_spin.setDecimals(0)
+        self.k_density_spin.setValue(2500.0)
+        self.k_density_spin.setSuffix(" kg/m3")
+        dynamic_row.addWidget(self.k_density_spin)
+        dynamic_row.addStretch(1)
+        material_card.add_layout(dynamic_row)
         layout.addWidget(material_card)
 
         self._build_tip_detection_card(layout)
@@ -2300,6 +2319,11 @@ class CrackWaveAnalysisPage(QWidget):
             "When checked, the K window below replaces r_min/r_max above (the singular term is not fitted)."
         )
         settings_card.add(self.xfem_k_from_field_check)
+        # Always on (November 2026): with K_I/K_II as unknowns of the grey-level fit they come out ~0
+        # (-0.003 for a true 1.0 on a synthetic test); that mode is no longer offered.
+        self.xfem_k_from_field_check.setChecked(True)
+        self.xfem_k_from_field_check.setEnabled(False)
+        self.xfem_k_from_field_check.setVisible(False)
         xfem_k_field_row = QHBoxLayout()
         xfem_k_field_row.addWidget(QLabel("K method"))
         self.xfem_k_field_method_combo = QComboBox()
@@ -4978,8 +5002,6 @@ class CrackWaveAnalysisPage(QWidget):
         """compute_xfem_dic_time_series kwargs for the "K from the fitted field" option. When it is on,
         the singular term is not fitted, so r_min/r_max (normally the singular term's window) become the
         K ring window; when off, returns {} and the legacy joint fit is unchanged."""
-        if not self.xfem_k_from_field_check.isChecked():
-            return {}
         r_min = float(self.xfem_k_rmin_spin.value())
         r_max = float(self.xfem_k_rmax_spin.value())
         if r_max <= r_min:
@@ -4987,7 +5009,12 @@ class CrackWaveAnalysisPage(QWidget):
         return dict(
             k_from_field=True, k_field_method=self.xfem_k_field_method_combo.currentData() or "ring_affine",
             k_tip_offset_px=float(self.xfem_k_offset_spin.value()), r_min_px=r_min, r_max_px=r_max,
+            density_kg_m3=self._dynamic_k_density(),
         )
+
+    def _dynamic_k_density(self):
+        """Density for the dynamic crack-tip field, or None (static field)."""
+        return float(self.k_density_spin.value()) if self.dynamic_k_check.isChecked() else None
 
     def _xfem_tip_detection_mode(self) -> str:
         """Which auto-detect search algorithm the Auto-detected tip
@@ -5508,6 +5535,7 @@ class CrackWaveAnalysisPage(QWidget):
                         tangent_window_px=tangent_window, smoothing=entry.get("smoothing", "raw tip positions"),
                         tip_offset_px=self.direct_k_offset_spin.value(),
                         trim_after_arrest=self.direct_k_trim_check.isChecked(),
+                        density_kg_m3=self._dynamic_k_density(),
                     )
                 except DirectKError as exc:
                     problems.append(f"\"{entry['label']}\": {exc}")

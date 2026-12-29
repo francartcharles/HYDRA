@@ -496,10 +496,15 @@ class CameraSyncPage(QWidget):
         card.add_layout(_row("Dark scaling", self.dark_scaling_combo))
         self.pedestal_spin = self._bind("calibration_pedestal", _dspin(0, 65535, 0, 25, 1, " ADU", special="off"))
         self.pedestal_spin.setToolTip("Black pixels = pixels darker than the master dark (dark specimen, dark frames taken in other conditions, "
-                                      "noise amplified at the edges). Without a pedestal their value is replaced by the noise floor. "
+                                      "noise amplified at the edges). Without a pedestal they are clipped at 0 (a positive bias in dark areas); "
+                                      "by default an automatic pedestal is used. "
                                       "A pedestal of about 3-5 x the noise (in ADU after calibration) keeps the noise symmetric. "
                                       "After 'Prepare/Process' see alignment_check/negative_pixels_camN.png and the warnings of the report.")
         card.add_layout(_row("Calibration pedestal (keeps the noise of dark pixels instead of clipping it at 0)", self.pedestal_spin))
+        self.pedestal_auto_check = self._bind("calibration_pedestal_auto", QCheckBox(
+            "Automatic pedestal when off (4 x the noise of a raw dark frame, the same for all cameras)"))
+        self.pedestal_auto_check.setChecked(True)
+        card.add_layout(_row(self.pedestal_auto_check))
         self.lowfreq_spin = self._bind("flat_lowfreq_sigma_frac", _dspin(0.005, 0.5, 0.05, 0.005, 3))
         self._pix_lo, self._pix_hi = _dspin(0.1, 1.0, 0.7, 0.05, 2), _dspin(1.0, 5.0, 1.4, 0.05, 2)
         self.pix_smooth_spin = self._bind("flat_pixel_smooth_sigma_px", _dspin(0, 20, 1.0, 0.25, 2, " px"))
@@ -551,6 +556,14 @@ class CameraSyncPage(QWidget):
         self.ref_cam_combo = self._bind("reference_camera_index", _combo([(c, CAM_LABELS[c]) for c in range(3)]))
         self.level_check = self._bind("align_level_reference", QCheckBox("Level the reference camera first (draw a baseline that is rotated to horizontal)"))
         self.level_check.setChecked(True)
+        self.auto_refine_check = self._bind("align_auto_refine", QCheckBox(
+            "Refine the clicked alignment automatically (sub-pixel, rotation + translation)"))
+        self.auto_refine_check.setChecked(True)
+        self.auto_refine_check.setToolTip(
+            "After the lines and points are clicked, each camera's rotation and translation are refined "
+            "by least squares on the images themselves (gain/offset between cameras accounted for, cubic "
+            "B-spline sampling). A residual misalignment between interleaved cameras shows up as a false "
+            "displacement or strain between consecutive frames in the DIC.")
         self.align_first_check = self._bind("align_use_first_image", QCheckBox("Use the first image (otherwise the median of calibrated frames)"))
         self.align_first_check.setChecked(True)
         self.interp_combo = self._bind("align_interpolation", _combo([("cubic", "Cubic (recommended)"), ("lanczos", "Lanczos"), ("linear", "Linear")]))
@@ -559,6 +572,7 @@ class CameraSyncPage(QWidget):
         self.margin_spin = self._bind("autocrop_margin_px", _ispin(0, 10000, 0, " px"))
         card.add_layout(_row("Reference camera", self.ref_cam_combo, "Interpolation", self.interp_combo))
         card.add_layout(_row(self.level_check))
+        card.add_layout(_row(self.auto_refine_check))
         card.add_layout(_row(self.align_first_check))
         card.add_layout(_row(self.autocrop_check, "Margin", self.margin_spin))
         self.align_canvas = PlotCanvas(figsize=(9, 3.2), show_toolbar=False)
@@ -1017,10 +1031,24 @@ class CameraSyncPage(QWidget):
         trans = [(0.0, 0.0)] * n
         for cam in order[1:]:
             trans[cam] = (pts[ref][0] - pts[cam][0], pts[ref][1] - pts[cam][1])
-        self._alignment = cs.make_alignment((h, w), ref, angles, trans)
+        method = "interactive_line_point"
+        if self.auto_refine_check.isChecked():
+            ref_matrix = cs.build_affine((h, w), angles[ref])
+            for cam in order[1:]:
+                try:
+                    a, dx, dy, info = cs.refine_alignment(prep.previews[ref], ref_matrix, prep.previews[cam],
+                                                          angles[cam], trans[cam][0], trans[cam][1])
+                except Exception as exc:  # noqa: BLE001 -- keep the clicked alignment
+                    self._log(f"Automatic refinement of camera {cam + 1} failed ({exc}); clicked alignment kept.")
+                    continue
+                self._log(f"Camera {cam + 1}: refined by {a - angles[cam]:+.4f} deg, ({dx - trans[cam][0]:+.3f}, "
+                          f"{dy - trans[cam][1]:+.3f}) px; residual RMS {info['rms_initial']:.4g} -> {info['rms']:.4g}.")
+                angles[cam], trans[cam] = a, (dx, dy)
+            method = "interactive_line_point+auto_refined"
+        self._alignment = cs.make_alignment((h, w), ref, angles, trans, method)
         self._after_alignment()
         self._log("Alignment: rotations (deg) " + ", ".join(f"cam{c + 1}={a:.3f}" for c, a in enumerate(angles))
-                  + "; translations (px) " + ", ".join(f"cam{c + 1}=({t[0]:.1f},{t[1]:.1f})" for c, t in enumerate(trans)))
+                  + "; translations (px) " + ", ".join(f"cam{c + 1}=({t[0]:.3f},{t[1]:.3f})" for c, t in enumerate(trans)))
         return True
 
     def _after_alignment(self):
@@ -1127,7 +1155,7 @@ class CameraSyncPage(QWidget):
         old = self._prep.cfg
         stale = [n for n in ("dark_folders", "flat_folders", "light_folders", "input_folders", "input_bit_depth", "skip_start",
                              "skip_end", "n_cameras", "flat_method", "use_static_light", "flat_lowfreq_sigma_frac", "flat_pixel_gain_limits",
-                             "flat_pixel_smooth_sigma_px", "flat_total_gain_limits", "gain_smooth_kernel_frac", "min_gain", "max_gain", "calibration_pedestal", "dark_scaling")
+                             "flat_pixel_smooth_sigma_px", "flat_total_gain_limits", "gain_smooth_kernel_frac", "min_gain", "max_gain", "calibration_pedestal", "calibration_pedestal_auto", "dark_scaling")
                  if getattr(cfg, n) != getattr(old, n)]
         if stale:
             msg = "Calibration settings changed since step 1 (" + ", ".join(stale) + "): run 'Prepare calibration' again."

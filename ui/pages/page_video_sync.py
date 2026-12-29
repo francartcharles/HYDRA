@@ -283,13 +283,32 @@ class VideoSyncPage(QWidget):
         manual_layout.addWidget(LabeledField(
             "Trigger frame number (0-based index into the loaded video/sequence)", self.trigger_frame_edit,
         ))
-        self.frame_offset_edit = QLineEdit("0")
-        manual_layout.addWidget(LabeledField(
-            "Exposure-pulse offset (advanced -- pulses recorded before the first saved frame; usually 0)",
-            self.frame_offset_edit,
-        ))
         trigger_card.add(self.manual_fields_widget)
         self.manual_fields_widget.setVisible(False)
+
+        # Both methods: which pulse is frame 0, and the signals' active levels (they used to be
+        # assumed: pulse k = frame k, and active-high exposure and trigger signals).
+        self.frame_offset_edit = QLineEdit("0")
+        self.frame_offset_edit.editingFinished.connect(self._on_clock_mapping_inputs_changed)
+        trigger_card.add(LabeledField(
+            "Exposure-pulse offset: pulse k is frame k - offset (pulses recorded before the first saved "
+            "frame; usually 0)", self.frame_offset_edit,
+        ))
+        polarity_row = QHBoxLayout()
+        polarity_row.addWidget(QLabel("Exposure signal active level"))
+        self.exposure_polarity_combo = QComboBox()
+        polarity_row.addWidget(self.exposure_polarity_combo)
+        polarity_row.addSpacing(16)
+        polarity_row.addWidget(QLabel("Trigger signal active level"))
+        self.trigger_polarity_combo = QComboBox()
+        polarity_row.addWidget(self.trigger_polarity_combo)
+        for combo in (self.exposure_polarity_combo, self.trigger_polarity_combo):
+            combo.addItem("Auto (idle level = level at the ends of the record)", "auto")
+            combo.addItem("Active high", "high")
+            combo.addItem("Active low", "low")
+            combo.currentIndexChanged.connect(self._on_clock_mapping_inputs_changed)
+        polarity_row.addStretch(1)
+        trigger_card.add_layout(polarity_row)
 
         run_row = QHBoxLayout()
         self.locate_button = QPushButton("Locate trigger frame")
@@ -551,8 +570,16 @@ class VideoSyncPage(QWidget):
         time = self._clock_data[:, time_col]
         exposure = self._clock_data[:, exposure_col]
         expected_period_s = self._expected_period_s()
-        _, peak_times = detect_pulse_train(time, exposure, expected_period_s=expected_period_s)
-        self._frame_times = estimate_frame_times(peak_times, self._source.n_frames, expected_period_s)
+        _, peak_times = detect_pulse_train(time, exposure, expected_period_s=expected_period_s,
+                                           polarity=self.exposure_polarity_combo.currentData() or "auto")
+        self._frame_times = estimate_frame_times(peak_times, self._source.n_frames, expected_period_s,
+                                                 frame_offset=self._frame_offset())
+
+    def _frame_offset(self) -> int:
+        try:
+            return int(float(self.frame_offset_edit.text() or "0"))
+        except (ValueError, AttributeError):
+            return 0
 
     def _active_frame_time(self) -> float | None:
         """Best-estimate absolute time of the frame currently on screen,
@@ -680,7 +707,9 @@ class VideoSyncPage(QWidget):
             result = locate_trigger_by_signal(
                 time, exposure, trigger_signal,
                 expected_period_s=expected_period_s, expected_n_frames=expected_n_frames,
-                match=self.match_combo.currentData(),
+                match=self.match_combo.currentData(), frame_offset=self._frame_offset(),
+                exposure_polarity=self.exposure_polarity_combo.currentData() or "auto",
+                trigger_polarity=self.trigger_polarity_combo.currentData() or "auto",
             )
         else:
             try:
@@ -706,6 +735,7 @@ class VideoSyncPage(QWidget):
             result = locate_trigger_by_frame_number(
                 time, exposure, frame_number, frequency_hz, frame_offset=frame_offset,
                 expected_period_s=expected_period_s, expected_n_frames=expected_n_frames,
+                exposure_polarity=self.exposure_polarity_combo.currentData() or "auto",
             )
 
         self._trigger_result = result
